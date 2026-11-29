@@ -174,6 +174,11 @@ sudo nginx-site remove  [主域名]
 
 # 手动触发所有证书续期检测并同步至 /etc/nginx/ssl/
 sudo nginx-site renew
+
+# 查看/更换 ACME 邮箱与 Cloudflare Token 并在线检测有效性
+sudo nginx-site config
+sudo nginx-site config -e new@example.com -t <新CF_Token>
+sudo nginx-site config -t clear
 ```
 
 ### `add` / `edit` 参数说明

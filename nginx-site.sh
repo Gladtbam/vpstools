@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.5.2"
+readonly VERSION="1.6.0"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -149,14 +149,16 @@ nginx-site.sh v${VERSION} - Nginx 站点与 SSL 证书管理工具
   remove  [主域名]            删除站点 (不传域名则弹出交互列表选择)
   list                        列出当前所有站点状态、代理模式、防护、限流、证书有效期与路径
   renew                       手动触发所有证书续期检测并同步至 ${SSL_BASE_DIR}
+  config                      查看/修改 ACME 邮箱与 Cloudflare Token 并在线检测有效性
   check-update                检测远程是否有新版本 (无需 root)
   update                      检测并交互式升级脚本至最新版本
   version, -v, --version      显示脚本版本号
   help, -h, --help            显示此帮助信息
 
-add / edit 可选非交互参数:
-  $0 add  -d <主域名> [-s <附加域名>] [-b <后端地址|端口>] [-m <dns-cf|http>] [-c <0|1|2>] [-a <global|zone|hostname>] [-p <std|stream>] [-r <0|1|2>]
-  $0 edit -d <主域名> [-b <新后端地址|端口>] [-c <0|1|2>] [-a <global|zone|hostname>] [-p <std|stream>] [-r <0|1|2>]
+add / edit / config 可选非交互参数:
+  $0 add    -d <主域名> [-s <附加域名>] [-b <后端地址|端口>] [-m <dns-cf|http>] [-c <0|1|2>] [-a <global|zone|hostname>] [-p <std|stream>] [-r <0|1|2>]
+  $0 edit   -d <主域名> [-b <新后端地址|端口>] [-c <0|1|2>] [-a <global|zone|hostname>] [-p <std|stream>] [-r <0|1|2>]
+  $0 config [-e <新邮箱>] [-t <新CF_Token|clear>]
     -b <地址|端口>: 后端地址，支持完整URL、host:port 或纯端口号 (如 8080 -> http://127.0.0.1:8080)
     -c 0|1|2      : CF 回源防护 (0=关闭, 1=仅CF IP, 2=CF IP + mTLS)
     -a global|zone|hostname : mTLS 作用域 (仅 -c 2 生效，默认 global 全局默认证书)
@@ -1648,6 +1650,282 @@ cmd_renew() {
     log_ok "证书续期检测与同步完成。"
 }
 
+validate_email() {
+    local email="$1"
+    [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]
+}
+
+mask_token() {
+    local tok="$1"
+    if [[ -z "$tok" ]]; then
+        echo "未配置"
+    elif (( ${#tok} <= 10 )); then
+        echo "已配置 (****)"
+    else
+        echo "${tok:0:4}****${tok: -4}"
+    fi
+}
+
+# 返回值: 0=有效且可访问Zone, 1=Token无效或权限不足, 2=缺少curl, 3=网络异常
+verify_cf_token() {
+    local token="$1"
+    if [[ -z "$token" || "$token" =~ [[:space:]] ]]; then
+        log_error "Cloudflare API Token 格式无效 (不能为空或包含空白字符)"
+        return 1
+    fi
+    if ! command -v curl >/dev/null 2>&1; then
+        log_error "未检测到 curl，无法在线验证 Cloudflare API Token"
+        return 2
+    fi
+
+    log_info "正在在线验证 Cloudflare API Token 有效性..."
+    local vresp="" zresp=""
+    local user_verify_ok=0
+    local token_expires=""
+    local v_err=""
+
+    if vresp=$(curl -sS --connect-timeout 5 --max-time 10 \
+        -H "Authorization: Bearer ${token}" \
+        -H "Content-Type: application/json" \
+        "${CF_API_BASE_URL}/user/tokens/verify" 2>/dev/null); then
+        if command -v python3 >/dev/null 2>&1; then
+            local vp=""
+            vp=$(python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("ERR\tinvalid_json")
+    sys.exit(0)
+if d.get("success"):
+    r = d.get("result") or {}
+    print("OK\t{}\t{}".format(r.get("status", ""), r.get("expires_on", "")))
+else:
+    errs = d.get("errors") or []
+    msg = "; ".join("{}: {}".format(e.get("code"), e.get("message")) for e in errs) if errs else "invalid_token"
+    print("ERR\t" + msg)
+' <<< "$vresp" || true)
+            if [[ "$vp" == OK$'\t'* ]]; then
+                local tstatus=""
+                IFS=$'\t' read -r _ tstatus token_expires <<< "$vp"
+                if [[ -n "$tstatus" && "$tstatus" != "active" ]]; then
+                    log_error "Cloudflare API Token 状态不可用: ${tstatus}"
+                    return 1
+                fi
+                user_verify_ok=1
+            elif [[ "$vp" == ERR$'\t'* ]]; then
+                v_err="${vp#ERR$'\t'}"
+            fi
+        elif grep -q '"success"[[:space:]]*:[[:space:]]*true' <<< "$vresp"; then
+            user_verify_ok=1
+        fi
+    fi
+
+    if ! zresp=$(curl -sS --connect-timeout 5 --max-time 10 \
+        -H "Authorization: Bearer ${token}" \
+        -H "Content-Type: application/json" \
+        "${CF_API_BASE_URL}/zones?per_page=10&status=active" 2>/dev/null); then
+        log_warn "连接 Cloudflare API 失败，无法在线校验 Token 有效性。"
+        return 3
+    fi
+
+    if command -v python3 >/dev/null 2>&1; then
+        local zp=""
+        zp=$(python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("ERR\tinvalid_json")
+    sys.exit(0)
+if d.get("success"):
+    res = d.get("result") or []
+    total = (d.get("result_info") or {}).get("total_count", len(res))
+    names = ", ".join(z.get("name", "") for z in res[:5] if z.get("name"))
+    print("OK\t{}\t{}".format(total, names))
+else:
+    errs = d.get("errors") or []
+    msg = "; ".join("{}: {}".format(e.get("code"), e.get("message")) for e in errs) if errs else "api_error"
+    print("ERR\t" + msg)
+' <<< "$zresp" || true)
+        if [[ "$zp" == OK$'\t'* ]]; then
+            local zcount="" znames=""
+            IFS=$'\t' read -r _ zcount znames <<< "$zp"
+            local exp_hint=""
+            [[ -n "$token_expires" ]] && exp_hint="，到期: ${token_expires%%T*}"
+            if [[ "$zcount" =~ ^[0-9]+$ ]] && (( zcount > 0 )); then
+                log_ok "Cloudflare API Token 验证有效 (可访问 ${zcount} 个区域: ${znames}${exp_hint})。"
+                return 0
+            else
+                log_warn "Token 本身有效，但未关联任何活跃域名区域 (请检查域名范围与 DNS & Zones → Zone: Read)。"
+                return 1
+            fi
+        else
+            local z_err="${zp#ERR$'\t'}"
+            if [[ $user_verify_ok -eq 1 ]]; then
+                log_warn "Token 本身有效，但无法读取 Zone 列表 (${z_err})，请检查 DNS & Zones → Zone: Read 权限。"
+            else
+                log_error "Cloudflare API Token 验证失败 (${z_err:-$v_err})。"
+            fi
+            return 1
+        fi
+    else
+        if grep -q '"success"[[:space:]]*:[[:space:]]*true' <<< "$zresp"; then
+            log_ok "Cloudflare API Token 验证有效。"
+            return 0
+        else
+            log_error "Cloudflare API Token 验证失败，请检查 Token 及 Zone: Read 权限。"
+            return 1
+        fi
+    fi
+}
+
+cmd_config() {
+    local new_email=""
+    local new_token=""
+    local token_specified=0
+    local OPTIND=1
+
+    while getopts "e:t:" opt; do
+        case "$opt" in
+            e) new_email="$OPTARG" ;;
+            t) new_token="$OPTARG"; token_specified=1 ;;
+            *) usage ;;
+        esac
+    done
+
+    local cur_email="${ACME_EMAIL:-}"
+    local cur_token="${CF_API_TOKEN:-}"
+    local is_interactive=0
+    if [[ -z "$new_email" && $token_specified -eq 0 ]]; then
+        is_interactive=1
+    fi
+
+    if [[ $is_interactive -eq 1 ]]; then
+        printf '%s\n' "${DIM}--------------------------------------------------------${NC}"
+        printf '%s\n' "${BOLD}${CYAN}ACME 邮箱与 Cloudflare API Token 管理${NC}"
+        printf '%s\n' "  当前 ACME 邮箱 : ${CYAN}${cur_email:-未配置}${NC}"
+        printf '%s\n' "  当前 CF Token  : $(mask_token "$cur_token")"
+        printf '%s\n' "${DIM}(提示: 直接回车留空将保持对应项不变，并检测当前 Token 有效性)${NC}"
+        printf '%s\n' "${DIM}--------------------------------------------------------${NC}"
+
+        while true; do
+            local input_email=""
+            read -rp "1. 新的 Let's Encrypt 通知邮箱 [当前: ${cur_email}，留空保持不变]: " input_email
+            new_email="${input_email:-$cur_email}"
+            if [[ -z "$new_email" ]] || ! validate_email "$new_email"; then
+                log_error "邮箱格式无效: ${new_email}，请重新输入"
+                continue
+            fi
+            break
+        done
+
+        while true; do
+            local input_token=""
+            if [[ -n "$cur_token" ]]; then
+                read -rp "2. 新的 Cloudflare API Token [当前: 已配置，留空保持不变，输入 clear 清除]: " input_token
+                if [[ "${input_token,,}" == "clear" ]]; then
+                    new_token=""
+                    token_specified=1
+                elif [[ -n "$input_token" ]]; then
+                    new_token="$input_token"
+                    token_specified=1
+                else
+                    new_token="$cur_token"
+                    token_specified=0
+                fi
+            else
+                read -rp "2. 新的 Cloudflare API Token [当前: 未配置，留空跳过]: " input_token
+                if [[ -n "$input_token" ]]; then
+                    new_token="$input_token"
+                    token_specified=1
+                else
+                    new_token=""
+                    token_specified=0
+                fi
+            fi
+
+            if [[ $token_specified -eq 1 && -n "$new_token" ]]; then
+                local vrc=0
+                verify_cf_token "$new_token" || vrc=$?
+                if [[ $vrc -eq 0 ]]; then
+                    break
+                else
+                    local retry_tok=""
+                    read -rp "是否重新输入 Cloudflare API Token [留空重新输入，输入 n 放弃修改] [Y/n]: " retry_tok
+                    if [[ "${retry_tok:-Y}" =~ ^[Nn]$ ]]; then
+                        log_info "已取消 Token 修改，保持原配置不变。"
+                        new_token="$cur_token"
+                        token_specified=0
+                        break
+                    fi
+                fi
+            else
+                break
+            fi
+        done
+    else
+        new_email="${new_email:-$cur_email}"
+        if [[ -z "$new_email" ]] || ! validate_email "$new_email"; then
+            log_error "邮箱格式无效: ${new_email}"
+            return 1
+        fi
+        if [[ $token_specified -eq 1 ]]; then
+            if [[ "${new_token,,}" == "clear" ]]; then
+                new_token=""
+            elif [[ -n "$new_token" ]]; then
+                verify_cf_token "$new_token" || return 1
+            fi
+        else
+            new_token="$cur_token"
+        fi
+    fi
+
+    if [[ "$new_email" == "$cur_email" && "$new_token" == "$cur_token" ]]; then
+        log_info "配置未发生变更。"
+        if [[ -n "$cur_token" ]]; then
+            verify_cf_token "$cur_token" || true
+        fi
+        return 0
+    fi
+
+    cat << EOF > "$ACME_ENV_FILE"
+ACME_EMAIL="${new_email}"
+CF_API_TOKEN="${new_token}"
+WEBROOT="${WEBROOT:-/var/www/_letsencrypt}"
+SSL_BASE_DIR="${SSL_BASE_DIR}"
+EOF
+    chmod 600 "$ACME_ENV_FILE"
+
+    if [[ -n "$new_token" ]]; then
+        echo "dns_cloudflare_api_token = ${new_token}" > "$CF_CRED_FILE"
+        chmod 600 "$CF_CRED_FILE"
+        if ! dpkg-query -W -f='${Status}' python3-certbot-dns-cloudflare 2>/dev/null | grep -q "install ok installed"; then
+            log_warn "尚未安装 python3-certbot-dns-cloudflare，使用 DNS-01 签发证书前请运行 nginx-init.sh 或执行 apt-get install -y python3-certbot-dns-cloudflare"
+        fi
+    elif [[ -f "$CF_CRED_FILE" ]]; then
+        rm -f "$CF_CRED_FILE"
+        log_clean "已清除 Cloudflare Token 凭据文件: ${CF_CRED_FILE}"
+    fi
+
+    if [[ "$new_email" != "$cur_email" && -d "/etc/letsencrypt/accounts" ]]; then
+        if certbot update_account --email "$new_email" --non-interactive >/dev/null 2>&1; then
+            log_ok "已同步更新 Let's Encrypt 账户通知邮箱: ${new_email}"
+        else
+            log_warn "未能自动同步 Let's Encrypt 账户邮箱 (若尚未注册账户，将在下次签发证书时生效)。"
+        fi
+    fi
+
+    ACME_EMAIL="$new_email"
+    CF_API_TOKEN="$new_token"
+
+    printf '%s\n' "${GREEN}========================================================${NC}"
+    printf '%s\n' "${BOLD}${GREEN}全局凭据配置更新成功！${NC}"
+    printf '%s\n' "  ACME 邮箱 : ${DIM}${cur_email:-未配置}${NC}  ${CYAN}-->${NC}  ${BOLD}${ACME_EMAIL}${NC}"
+    printf '%s\n' "  CF Token  : ${DIM}$(mask_token "$cur_token")${NC}  ${CYAN}-->${NC}  ${BOLD}$(mask_token "$CF_API_TOKEN")${NC}"
+    printf '%s\n' "${GREEN}========================================================${NC}"
+}
+
 cmd_update() {
     if ! command -v curl >/dev/null 2>&1; then
         log_error "未检测到 curl，无法检查或执行更新"
@@ -1747,9 +2025,10 @@ interactive_menu() {
         printf '%s\n' "  ${CYAN}[7]${NC} 手动触发证书续期与同步 ${DIM}(renew)${NC}"
         printf '%s\n' "  ${CYAN}[8]${NC} 测试配置并重载 Nginx ${DIM}(nginx -t && reload)${NC}"
         printf '%s\n' "  ${CYAN}[9]${NC} 检查并升级脚本 ${DIM}(update)${NC}"
+        printf '%s\n' "  ${CYAN}[10]${NC} 修改邮箱与 Cloudflare Token ${DIM}(config)${NC}"
         printf '%s\n' "  ${DIM}[0] 退出面板${NC}"
         printf '%s\n' "${DIM}--------------------------------------------------------${NC}"
-        read -rp "请选择操作编号 [0-9]: " action
+        read -rp "请选择操作编号 [0-10]: " action
         case "${action:-}" in
             1) cmd_list ;;
             2) cmd_add || true ;;
@@ -1760,8 +2039,9 @@ interactive_menu() {
             7) cmd_renew || true ;;
             8) reload_nginx || true ;;
             9) cmd_update || true ;;
+            10) cmd_config || true ;;
             0|q|Q) log_info "已退出管理面板。"; exit 0 ;;
-            *) log_warn "无效选项，请输入 0 到 9 之间的数字。" ;;
+            *) log_warn "无效选项，请输入 0 到 10 之间的数字。" ;;
         esac
     done
 }
@@ -1779,6 +2059,7 @@ else
         remove)  cmd_remove "$@" ;;
         list)    cmd_list ;;
         renew)   cmd_renew ;;
+        config)  cmd_config "$@" ;;
         update)  cmd_update ;;
         menu)    interactive_menu ;;
         *)       usage ;;
