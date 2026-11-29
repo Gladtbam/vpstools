@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.3.1"
+readonly VERSION="1.4.0"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -153,8 +153,9 @@ nginx-site.sh v${VERSION} - Nginx 站点与 SSL 证书管理工具
   help, -h, --help            显示此帮助信息
 
 add / edit 可选非交互参数:
-  $0 add  -d <主域名> [-s <附加域名>] [-b <后端地址>] [-m <dns-cf|http>] [-c <0|1|2>] [-p <std|stream>] [-r <0|1|2>]
-  $0 edit -d <主域名> [-b <新后端地址>] [-c <0|1|2>] [-p <std|stream>] [-r <0|1|2>]
+  $0 add  -d <主域名> [-s <附加域名>] [-b <后端地址|端口>] [-m <dns-cf|http>] [-c <0|1|2>] [-p <std|stream>] [-r <0|1|2>]
+  $0 edit -d <主域名> [-b <新后端地址|端口>] [-c <0|1|2>] [-p <std|stream>] [-r <0|1|2>]
+    -b <地址|端口>: 后端地址，支持完整URL、host:port 或纯端口号 (如 8080 -> http://127.0.0.1:8080)
     -c 0|1|2      : CF 回源防护 (0=关闭, 1=仅CF IP, 2=CF IP + mTLS)
     -p std|stream : 反代缓冲模式 (std=标准Web缓冲, stream=流媒体/SSE无缓冲)
     -r 0|1|2      : 请求频率限制 (0=不限流, 1=宽松20r/s+50突发, 2=严格5r/s+15突发)
@@ -430,6 +431,35 @@ ${rl_block:+${rl_block}$'\n'}        proxy_pass ${backend_proto}://${upstream_na
 EOF
 }
 
+normalize_backend() {
+    local raw="$1"
+    local out_var="$2"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+
+    if [[ -z "$raw" ]]; then
+        log_error "后端地址不能为空"
+        return 1
+    fi
+
+    if [[ "$raw" =~ ^:?([0-9]+)$ ]]; then
+        local port=$((10#${BASH_REMATCH[1]}))
+        if (( port < 1 || port > 65535 )); then
+            log_error "端口号无效: ${BASH_REMATCH[1]} (有效范围 1-65535)"
+            return 1
+        fi
+        printf -v "$out_var" 'http://127.0.0.1:%d' "$port"
+        return 0
+    fi
+
+    if [[ ! "$raw" =~ ^https?:// ]]; then
+        raw="http://${raw}"
+    fi
+    raw="${raw%/}"
+
+    printf -v "$out_var" '%s' "$raw"
+}
+
 # ==============================================================================
 # 核心功能：新增站点与证书签发/复用
 # ==============================================================================
@@ -481,12 +511,10 @@ cmd_add() {
     fi
 
     if [[ -z "$backend" ]]; then
-        read -rp "3. 反向代理后端地址 [留空默认 http://127.0.0.1:8080]: " backend
+        read -rp "3. 反向代理后端地址 (支持直接填端口号，如 8080) [留空默认 http://127.0.0.1:8080]: " backend
         backend="${backend:-http://127.0.0.1:8080}"
     fi
-    if [[ ! "$backend" =~ ^https?:// ]]; then
-        backend="http://${backend}"
-    fi
+    normalize_backend "$backend" backend || return 1
 
     local cert_dir_name="$domain"
     local need_issue="Y"
@@ -708,7 +736,7 @@ cmd_edit() {
         printf '%s\n' "${DIM}(提示: 直接按回车键将保持对应项的当前值不变)${NC}"
         printf '%s\n' "${DIM}--------------------------------------------------------${NC}"
 
-        read -rp "1. 反向代理后端地址 [当前: ${cur_backend}，留空保持不变]: " input_backend
+        read -rp "1. 反向代理后端地址 (支持直接填端口号，如 8080) [当前: ${cur_backend}，留空保持不变]: " input_backend
         new_backend="${input_backend:-$cur_backend}"
 
         echo ""
@@ -749,9 +777,7 @@ cmd_edit() {
         new_ratelimit="${new_ratelimit:-$cur_ratelimit}"
     fi
 
-    if [[ ! "$new_backend" =~ ^https?:// ]]; then
-        new_backend="http://${new_backend}"
-    fi
+    normalize_backend "$new_backend" new_backend || return 1
 
     if [[ "$new_backend" == "$cur_backend" && "$new_cf_only" == "$cur_cf_mode" && "$new_profile" == "$cur_profile" && "$new_ratelimit" == "$cur_ratelimit" ]]; then
         log_info "配置未发生任何改变，无需更新。"

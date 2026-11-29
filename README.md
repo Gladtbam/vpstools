@@ -173,7 +173,7 @@ sudo nginx-site renew
 | --- | --- | --- |
 | `-d` | 站点主域名 | 如 `example.com`、`sub.example.com` |
 | `-s` | 附加域名 / 泛域名（仅 `add`，多个用逗号分隔） | 如 `www.example.com,*.example.com` |
-| `-b` | 反向代理后端地址 | 如 `http://127.0.0.1:8080` |
+| `-b` | 反向代理后端地址 | 如 `8080`、`:8080`、`127.0.0.1:8080` 或 `http://127.0.0.1:8080`（纯端口自动补全为 `http://127.0.0.1:<端口>`） |
 | `-m` | 证书验证方式（仅 `add`） | `dns-cf`（Cloudflare DNS-01）/ `http`（Webroot HTTP-01） |
 | `-c` | Cloudflare 回源防护等级 | `0`=关闭，`1`=仅 CF IP，`2`=CF IP + mTLS |
 | `-p` | 反向代理工作模式 | `std`=标准 Web 缓冲，`stream`=流媒体/SSE 无缓冲 |
