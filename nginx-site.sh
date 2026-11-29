@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.5.0"
+readonly VERSION="1.5.1"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -274,6 +274,21 @@ select_site_interactive() {
             log_warn "输入无效，请输入 0 到 $((i-1)) 之间的数字。"
         fi
     done
+}
+
+reload_nginx() {
+    if ! nginx -t; then
+        log_error "Nginx 配置语法测试失败"
+        return 1
+    fi
+    if systemctl is-active --quiet nginx; then
+        systemctl reload nginx
+        log_ok "Nginx 配置校验通过并已重载。"
+    else
+        log_warn "检测到 Nginx 当前未运行，正在启动 Nginx ..."
+        systemctl start nginx
+        log_ok "Nginx 配置校验通过并已启动。"
+    fi
 }
 
 sync_cert_to_nginx_ssl() {
@@ -1151,7 +1166,7 @@ server {
 }
 EOF
                 [[ ! -L "$vhost_enab" ]] && ln -sf "$vhost_avail" "$vhost_enab"
-                nginx -t && systemctl reload nginx
+                reload_nginx
             fi
 
             certbot certonly --webroot -w "$WEBROOT" \
@@ -1198,12 +1213,30 @@ EOF
         prepare_cloudflare_aop "$domain" "$aop_mode" || return 1
     fi
 
-    render_vhost_conf "$domain" "$nginx_server_names" "$backend" "$cf_only" "$proxy_profile" "$rate_limit" "$cert_dir_name" "$aop_mode" "$AOP_CA_FILE"
+    local backup_file=""
+    local had_enab=0
+    [[ -f "$vhost_avail" ]] && { backup_file="${vhost_avail}.bak"; cp -f "$vhost_avail" "$backup_file"; }
+    [[ -L "$vhost_enab" ]] && had_enab=1
+
+    if ! render_vhost_conf "$domain" "$nginx_server_names" "$backend" "$cf_only" "$proxy_profile" "$rate_limit" "$cert_dir_name" "$aop_mode" "$AOP_CA_FILE"; then
+        [[ -n "$backup_file" && -f "$backup_file" ]] && mv -f "$backup_file" "$vhost_avail"
+        return 1
+    fi
 
     if [[ ! -L "$vhost_enab" ]]; then
         ln -sf "$vhost_avail" "$vhost_enab"
     fi
-    nginx -t && systemctl reload nginx
+    if ! reload_nginx; then
+        log_error "Nginx 重载失败，正在回滚站点 [${domain}] 配置..."
+        if [[ -n "$backup_file" && -f "$backup_file" ]]; then
+            mv -f "$backup_file" "$vhost_avail"
+        else
+            rm -f "$vhost_avail"
+        fi
+        [[ $had_enab -eq 0 ]] && rm -f "$vhost_enab"
+        return 1
+    fi
+    [[ -n "$backup_file" ]] && rm -f "$backup_file"
 
     local cf_summary="Mode ${cf_only}"
     [[ "$cf_only" == "2" ]] && cf_summary="Mode 2 (${aop_mode})"
@@ -1389,8 +1422,7 @@ cmd_edit() {
     cp -f "$vhost_avail" "$backup_file"
 
     if render_vhost_conf "$domain" "$cur_server_names" "$new_backend" "$new_cf_only" "$new_profile" "$new_ratelimit" "$cur_cert_dir_name" "$new_aop_mode" "$AOP_CA_FILE"; then
-        if nginx -t; then
-            systemctl reload nginx
+        if reload_nginx; then
             rm -f "$backup_file"
             local cur_cf_disp="Mode ${cur_cf_mode}"
             [[ "$cur_cf_mode" == "2" ]] && cur_cf_disp="Mode 2 (${cur_aop_mode})"
@@ -1428,7 +1460,10 @@ cmd_enable() {
     [[ ! -f "$vhost_avail" ]] && { log_error "站点配置文件不存在: ${vhost_avail}"; return 1; }
     [[ -L "$vhost_enab" ]] && { log_ok "站点 [${domain}] 已处于启用状态。"; return 0; }
     ln -sf "$vhost_avail" "$vhost_enab"
-    nginx -t && systemctl reload nginx
+    if ! reload_nginx; then
+        rm -f "$vhost_enab"
+        return 1
+    fi
     log_ok "站点 [${domain}] 已成功启用。"
 }
 
@@ -1441,7 +1476,7 @@ cmd_disable() {
     local vhost_enab="${SITES_ENAB}/${domain}.conf"
     [[ ! -L "$vhost_enab" && ! -f "$vhost_enab" ]] && { log_ok "站点 [${domain}] 当前未启用。"; return 0; }
     rm -f "$vhost_enab"
-    nginx -t && systemctl reload nginx
+    reload_nginx
     log_ok "站点 [${domain}] 已禁用 (配置文件与证书仍保留)。"
 }
 
@@ -1456,11 +1491,20 @@ cmd_remove() {
 
     local vhost_avail="${SITES_AVAIL}/${domain}.conf"
     local vhost_enab="${SITES_ENAB}/${domain}.conf"
-    [[ -L "$vhost_enab" || -f "$vhost_enab" ]] && rm -f "$vhost_enab"
+    local removed_conf=0
+    if [[ -L "$vhost_enab" || -f "$vhost_enab" ]]; then
+        rm -f "$vhost_enab"
+        removed_conf=1
+    fi
     if [[ -f "$vhost_avail" ]]; then
         rm -f "$vhost_avail"
-        nginx -t && systemctl reload nginx
+        removed_conf=1
+    fi
+    if [[ $removed_conf -eq 1 ]]; then
+        reload_nginx
         log_clean "站点 [${domain}] 的 Nginx 配置已删除。"
+    else
+        log_warn "未找到站点 [${domain}] 的 Nginx 配置文件。"
     fi
 
     if [[ -d "${SSL_BASE_DIR}/${domain}" || -d "/etc/letsencrypt/live/${domain}" || -d "${CF_AOP_DIR}/host-${domain}" ]]; then
@@ -1600,7 +1644,7 @@ cmd_renew() {
         cname=$(basename "$live_dir")
         [[ -f "${live_dir}/fullchain.pem" ]] && sync_cert_to_nginx_ssl "$cname"
     done
-    nginx -t && systemctl reload nginx
+    reload_nginx
     log_ok "证书续期检测与同步完成。"
 }
 
@@ -1714,7 +1758,7 @@ interactive_menu() {
             5) cmd_disable || true ;;
             6) cmd_remove || true ;;
             7) cmd_renew || true ;;
-            8) nginx -t && systemctl reload nginx && log_ok "Nginx 配置测试通过并已重载。" || true ;;
+            8) reload_nginx || true ;;
             9) cmd_update || true ;;
             0|q|Q) log_info "已退出管理面板。"; exit 0 ;;
             *) log_warn "无效选项，请输入 0 到 9 之间的数字。" ;;
