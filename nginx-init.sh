@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.2.0"
+readonly VERSION="1.2.1"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -370,7 +370,6 @@ TMP_FILE="${CONF_FILE}.tmp"
 mv "$TMP_FILE" "$CONF_FILE"
 nginx -t >/dev/null 2>&1 && systemctl reload nginx || true'
 
-[[ ! -f "/etc/nginx/conf.d/01-cloudflare-realip.conf" ]] && /usr/local/bin/update-cf-ips.sh
 ensure_dir "/etc/cron.weekly" "755"
 [[ ! -L "/etc/cron.weekly/update-cf-ips" ]] && ln -sf /usr/local/bin/update-cf-ips.sh /etc/cron.weekly/update-cf-ips
 
@@ -390,8 +389,21 @@ if [[ -n "${RENEWED_LINEAGE:-}" && -d "${RENEWED_LINEAGE}" ]]; then
 fi
 nginx -t && systemctl reload nginx'
 
+log_step ">>> 同步 Cloudflare 回源 IP 库并校验重载 Nginx..."
+if /usr/local/bin/update-cf-ips.sh && [[ -s "/etc/nginx/conf.d/01-cloudflare-realip.conf" ]] && grep -q 'is_cloudflare_node' "/etc/nginx/conf.d/01-cloudflare-realip.conf"; then
+    log_ok "Cloudflare 回源 IP 库已更新: /etc/nginx/conf.d/01-cloudflare-realip.conf"
+else
+    if [[ -s "/etc/nginx/conf.d/01-cloudflare-realip.conf" ]] && grep -q 'is_cloudflare_node' "/etc/nginx/conf.d/01-cloudflare-realip.conf"; then
+        log_warn "本次拉取 Cloudflare IP 失败，将保留现有 /etc/nginx/conf.d/01-cloudflare-realip.conf"
+    else
+        log_error "更新 Cloudflare IP 库失败，且缺少有效的 /etc/nginx/conf.d/01-cloudflare-realip.conf"
+        exit 1
+    fi
+fi
+
 nginx -t
 systemctl enable --now nginx
+systemctl reload nginx
 systemctl enable --now certbot.timer
 
 ANTI_SCAN_STATUS="已关闭"

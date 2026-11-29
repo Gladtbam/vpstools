@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.2.0"
+readonly VERSION="1.2.1"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -244,6 +244,20 @@ render_vhost_conf() {
     fi
 
     local cf_protection_block=""
+    if [[ "$cf_only" == "1" || "$cf_only" == "2" ]]; then
+        if [[ ! -s "/etc/nginx/conf.d/01-cloudflare-realip.conf" ]] || ! grep -q 'is_cloudflare_node' "/etc/nginx/conf.d/01-cloudflare-realip.conf"; then
+            if [[ -x "/usr/local/bin/update-cf-ips.sh" ]]; then
+                log_warn "未检测到有效的 Cloudflare IP 库，正在自动执行 /usr/local/bin/update-cf-ips.sh ..."
+                if ! /usr/local/bin/update-cf-ips.sh || [[ ! -s "/etc/nginx/conf.d/01-cloudflare-realip.conf" ]] || ! grep -q 'is_cloudflare_node' "/etc/nginx/conf.d/01-cloudflare-realip.conf"; then
+                    log_error "更新 Cloudflare IP 库失败，无法启用 CF-Mode ${cf_only}"
+                    return 1
+                fi
+            else
+                log_error "缺少 /etc/nginx/conf.d/01-cloudflare-realip.conf，请先运行 nginx-init.sh"
+                return 1
+            fi
+        fi
+    fi
     if [[ "$cf_only" == "1" ]]; then
         cf_protection_block=$'    # 仅允许 Cloudflare 回源 IP 访问\n    if ($is_cloudflare_node = 0) {\n        return 444;\n    }'
     elif [[ "$cf_only" == "2" ]]; then
