@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.1.0"
+readonly VERSION="1.1.1"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -229,25 +229,13 @@ resolve_script() {
 
 do_uninstall() {
     local target_bin="${INSTALL_DIR}/nginx-site"
-    local target_link="${INSTALL_DIR}/nginx-site.sh"
-    local removed=0
 
     if [[ -f "$target_bin" || -L "$target_bin" ]]; then
         rm -f "$target_bin"
         printf '%s\n' "${YELLOW}[REMOVE]${NC} 已删除: ${target_bin}"
-        removed=1
-    fi
-
-    if [[ -L "$target_link" || -f "$target_link" ]]; then
-        rm -f "$target_link"
-        printf '%s\n' "${YELLOW}[REMOVE]${NC} 已删除: ${target_link}"
-        removed=1
-    fi
-
-    if [[ $removed -eq 0 ]]; then
-        log_info "未在 ${INSTALL_DIR} 中检测到已安装的 nginx-site。"
-    else
         log_ok "nginx-site 卸载完成 (Nginx 站点配置与 SSL 证书已保留)。"
+    else
+        log_info "未在 ${INSTALL_DIR} 中检测到已安装的 nginx-site。"
     fi
 }
 
@@ -278,26 +266,18 @@ install_or_upgrade_nginx_site() {
     resolve_script "nginx-site.sh" site_script
 
     local target_bin="${INSTALL_DIR}/nginx-site"
-    local target_link="${INSTALL_DIR}/nginx-site.sh"
 
     local target_ver
     target_ver=$(extract_version "$site_script")
     target_ver="${target_ver:-unknown}"
 
-    local existing_file=""
-    if [[ -f "$target_bin" ]]; then
-        existing_file="$target_bin"
-    elif [[ -f "$target_link" ]]; then
-        existing_file="$target_link"
-    fi
-
     local action_label="安装"
-    if [[ -z "$existing_file" ]]; then
+    if [[ ! -f "$target_bin" ]]; then
         printf '%s\n' "${GREEN}[INSTALL]${NC} 全新安装 nginx-site (${BOLD}v${target_ver}${NC}) -> ${target_bin}"
         action_label="安装"
     else
         local installed_ver
-        installed_ver=$(extract_version "$existing_file")
+        installed_ver=$(extract_version "$target_bin")
         if [[ -z "$installed_ver" ]]; then
             printf '%s\n' "${GREEN}[UPGRADE]${NC} 检测到旧版 nginx-site (无版本号) -> 升级至 ${BOLD}v${target_ver}${NC}"
             action_label="升级"
@@ -337,12 +317,11 @@ install_or_upgrade_nginx_site() {
     cp -f "$site_script" "$tmp_target"
     chmod 755 "$tmp_target"
     mv -f "$tmp_target" "$target_bin"
-    ln -sf "nginx-site" "$target_link"
 
     local verified_ver=""
     verified_ver=$("$target_bin" --version 2>/dev/null || echo "nginx-site.sh v${target_ver}")
     log_ok "nginx-site ${action_label}完成: ${BOLD}${verified_ver}${NC}"
-    printf '%s\n' "     命令路径: ${CYAN}${target_bin}${NC} ${DIM}(兼容软链: ${target_link})${NC}"
+    printf '%s\n' "     命令路径: ${CYAN}${target_bin}${NC}"
 }
 
 printf '%s\n' "${CYAN}========================================================${NC}"

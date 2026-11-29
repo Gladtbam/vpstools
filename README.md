@@ -19,7 +19,7 @@
 ### 1. 一键安装与版本升级 (`install.sh`)
 - 支持远程一键执行（自动从 GitHub 拉取脚本）与本地仓库直接执行（优先使用同目录脚本）。
 - 自动检测已安装的 `nginx-site` 版本，清晰区分**全新安装 / 升级 / 重装 / 降级确认**。
-- 安装前自动使用 `bash -n` 进行语法校验，采用临时文件原子替换写入 `/usr/local/bin/nginx-site`（并创建 `/usr/local/bin/nginx-site.sh` 兼容软链）。
+- 安装前自动使用 `bash -n` 进行语法校验，采用临时文件原子替换写入 `/usr/local/bin/nginx-site`。
 - 支持 `--skip-init`（仅升级 `nginx-site`）、`--init-only`、`--remote`、`--ref`、`--uninstall` 等选项。
 
 ### 2. 全局安全与性能基线 (`nginx-init.sh`)
@@ -62,7 +62,7 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/Gladtbam/vpstools/main/
 
 执行后将依次完成：
 1. 调用 `nginx-init.sh` 引导配置 Let's Encrypt 邮箱、可选 Cloudflare API Token、防扫描策略与全局模板。
-2. 将 `nginx-site.sh` 安装到 `/usr/local/bin/nginx-site`（同时建立 `/usr/local/bin/nginx-site.sh` 软链）。
+2. 将 `nginx-site.sh` 安装到 `/usr/local/bin/nginx-site`。
 
 ### 方式二：克隆仓库本地安装
 
@@ -166,7 +166,7 @@ sudo nginx-site renew
 
 | 路径 | 说明 |
 | --- | --- |
-| `/usr/local/bin/nginx-site` | 已安装的站点管理命令（`/usr/local/bin/nginx-site.sh` 为兼容软链） |
+| `/usr/local/bin/nginx-site` | 已安装的站点管理命令 |
 | `/usr/local/bin/update-cf-ips.sh` | Cloudflare IP 段同步脚本（由 `/etc/cron.weekly/update-cf-ips` 每周更新） |
 | `/etc/nginx/ssl/.acme.env` | ACME 邮箱与 Cloudflare Token 配置（权限 `600`） |
 | `/etc/nginx/ssl/.cloudflare.ini` | Certbot Cloudflare DNS 插件凭据文件（权限 `600`） |
