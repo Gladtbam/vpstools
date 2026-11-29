@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.1.0"
+readonly VERSION="1.1.1"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -137,7 +137,7 @@ read -rp "3. 是否开启防 IP 直接扫描 (阻断未知 SNI 与 80 直连)? [
 ENABLE_ANTI_SCAN="${ENABLE_ANTI_SCAN:-Y}"
 
 if [[ -f "/etc/nginx/conf.d/00-global-proxy-ssl.conf" || -f "/etc/nginx/snippets/modern-ssl.conf" ]]; then
-    read -rp "4. 检测到部分 Nginx 全局配置或模板已存在，是否覆盖更新为最新限流增强版? [Y/n]: " OVERWRITE_EXISTING
+    read -rp "4. 检测到部分 Nginx 全局配置或模板已存在，是否覆盖更新为最新配置模板? [Y/n]: " OVERWRITE_EXISTING
     OVERWRITE_EXISTING="${OVERWRITE_EXISTING:-Y}"
 fi
 
@@ -377,6 +377,21 @@ nginx -t
 systemctl enable --now nginx
 systemctl enable --now certbot.timer
 
+ANTI_SCAN_STATUS="已关闭"
+if [[ "$ENABLE_ANTI_SCAN" =~ ^[Yy]$ ]]; then
+    ANTI_SCAN_STATUS="已开启 (80 返回 444 / 443 拒绝未知 SNI)"
+fi
+CF_DNS_STATUS="未配置 (仅 HTTP-01 验证)"
+if [[ -n "$CF_API_TOKEN" ]]; then
+    CF_DNS_STATUS="已配置 (支持 DNS-01 与泛域名证书)"
+fi
+
 printf '%s\n' "${GREEN}========================================================${NC}"
-printf '%s\n' "${BOLD}${GREEN}初始化完成！${NC}已预置 ${CYAN}req_normal (20r/s)${NC} 与 ${CYAN}req_strict (5r/s)${NC} 限流池。"
+printf '%s\n' "${BOLD}${GREEN}Nginx + Certbot 全局初始化完成！${NC}"
+printf '%s\n' "  ACME 邮箱  : ${CYAN}${ACME_EMAIL}${NC}"
+printf '%s\n' "  CF DNS验证 : ${CF_DNS_STATUS}"
+printf '%s\n' "  防扫描策略 : ${ANTI_SCAN_STATUS}"
+printf '%s\n' "  SSL 曲线   : ${ECDH_CURVES}"
+printf '%s\n' "  预置模板   : SSL / 反代 (std, stream) / 限流 (20r/s, 5r/s) / CF mTLS"
+printf '%s\n' "  自动任务   : certbot.timer + 证书同步钩子 + 每周更新 CF IP"
 printf '%s\n' "${GREEN}========================================================${NC}"
