@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.1.0"
+readonly VERSION="1.2.0"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -43,7 +43,7 @@ nginx-site.sh v${VERSION} - Nginx 站点与 SSL 证书管理工具
   enable  [主域名]            启用站点 (不传域名则弹出交互列表选择)
   disable [主域名]            禁用站点 (不传域名则弹出交互列表选择)
   remove  [主域名]            删除站点 (不传域名则弹出交互列表选择)
-  list                        列出当前所有站点状态、代理模式、防护、限流与证书路径
+  list                        列出当前所有站点状态、代理模式、防护、限流、证书有效期与路径
   renew                       手动触发所有证书续期检测并同步至 ${SSL_BASE_DIR}
   version, -v, --version      显示脚本版本号
   help, -h, --help            显示此帮助信息
@@ -717,10 +717,61 @@ cmd_remove() {
     fi
 }
 
+get_cert_expiry_info() {
+    local cert_file="$1"
+    CERT_EXPIRE_TEXT="-"
+    CERT_EXPIRE_COLOR="$DIM"
+
+    if [[ ! -f "$cert_file" ]]; then
+        return 0
+    fi
+
+    if ! command -v openssl >/dev/null 2>&1; then
+        CERT_EXPIRE_TEXT="N/A"
+        CERT_EXPIRE_COLOR="$YELLOW"
+        return 0
+    fi
+
+    local end_date_raw
+    end_date_raw=$(openssl x509 -in "$cert_file" -noout -enddate 2>/dev/null | cut -d= -f2- || true)
+    if [[ -z "$end_date_raw" ]]; then
+        CERT_EXPIRE_TEXT="INVALID"
+        CERT_EXPIRE_COLOR="$RED"
+        return 0
+    fi
+
+    local end_ts end_ymd now_ts diff_sec
+    end_ts=$(date -d "$end_date_raw" +%s 2>/dev/null || true)
+    end_ymd=$(date -d "$end_date_raw" +%Y-%m-%d 2>/dev/null || true)
+    if [[ -z "$end_ts" || -z "$end_ymd" ]]; then
+        CERT_EXPIRE_TEXT="N/A"
+        CERT_EXPIRE_COLOR="$YELLOW"
+        return 0
+    fi
+
+    now_ts=$(date +%s)
+    diff_sec=$((end_ts - now_ts))
+
+    if (( diff_sec < 0 )); then
+        CERT_EXPIRE_TEXT="${end_ymd} (EXP)"
+        CERT_EXPIRE_COLOR="$RED"
+    else
+        local days_left=$((diff_sec / 86400))
+        CERT_EXPIRE_TEXT="${end_ymd} (${days_left}d)"
+        if (( days_left <= 15 )); then
+            CERT_EXPIRE_COLOR="$RED"
+        elif (( days_left <= 30 )); then
+            CERT_EXPIRE_COLOR="$YELLOW"
+        else
+            CERT_EXPIRE_COLOR="$GREEN"
+        fi
+    fi
+}
+
 cmd_list() {
-    printf "\n%s%-24s %-9s %-22s %-7s %-8s %-11s %-28s%s\n" \
-        "${BOLD}${CYAN}" "DOMAIN" "STATUS" "BACKEND" "PROFILE" "CF-MODE" "RATELIMIT" "CERT_PATH" "$NC"
-    printf '%s\n' "${DIM}-----------------------------------------------------------------------------------------------------------------------------${NC}"
+    printf "\n%s%-24s %-9s %-22s %-7s %-8s %-11s %-18s %-28s%s\n" \
+        "${BOLD}${CYAN}" "DOMAIN" "STATUS" "BACKEND" "PROFILE" "CF-MODE" "RATELIMIT" "CERT_EXPIRE" "CERT_PATH" "$NC"
+    printf '%s\n' "${DIM}----------------------------------------------------------------------------------------------------------------------------------------${NC}"
     shopt -s nullglob
     local files=("${SITES_AVAIL}"/*.conf)
     if [[ ${#files[@]} -eq 0 ]]; then
@@ -755,17 +806,21 @@ cmd_list() {
 
         local cert_line
         cert_line=$(grep -oE 'ssl_certificate\s+[^;]+' "$f" | head -n1 | awk '{print $2}' || true)
+        local cert_file="${cert_line:-${SSL_BASE_DIR}/${domain}/fullchain.pem}"
         local cert_dir
-        cert_dir=$(dirname "${cert_line:-${SSL_BASE_DIR}/${domain}/fullchain.pem}")
+        cert_dir=$(dirname "$cert_file")
         local cert_status="${cert_dir}/ (缺失)"
         local cert_color="$RED"
-        if [[ -f "${cert_dir}/fullchain.pem" ]]; then
+        if [[ -f "$cert_file" ]]; then
             cert_status="${cert_dir}/"
             cert_color=""
         fi
 
-        printf "%-24s %s%-9s%s %-22s %-7s %-8s %-11s %s%-28s%s\n" \
-            "$domain" "$st_color" "$status" "$NC" "$backend" "$profile" "$cf_label" "$rl_label" "$cert_color" "$cert_status" "$NC"
+        get_cert_expiry_info "$cert_file"
+
+        printf "%-24s %s%-9s%s %-22s %-7s %-8s %-11s %s%-18s%s %s%-28s%s\n" \
+            "$domain" "$st_color" "$status" "$NC" "$backend" "$profile" "$cf_label" "$rl_label" \
+            "$CERT_EXPIRE_COLOR" "$CERT_EXPIRE_TEXT" "$NC" "$cert_color" "$cert_status" "$NC"
     done
     echo ""
 }

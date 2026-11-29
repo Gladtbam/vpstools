@@ -123,7 +123,7 @@ sudo nginx-site
 nginx-site --version
 nginx-site --help
 
-# 查看所有站点状态、代理模式、CF 防护、限流与证书路径
+# 查看所有站点状态、代理模式、CF 防护、限流、证书有效期与路径
 sudo nginx-site list
 
 # 交互式新增站点
