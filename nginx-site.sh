@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.4.0"
+readonly VERSION="1.5.0"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -27,11 +27,13 @@ REPO_OWNER="${VPSTOOLS_REPO_OWNER:-Gladtbam}"
 REPO_NAME="${VPSTOOLS_REPO_NAME:-vpstools}"
 REPO_REF="${VPSTOOLS_REPO_REF:-main}"
 RAW_BASE_URL="${VPSTOOLS_RAW_BASE_URL:-https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_REF}}"
+CF_API_BASE_URL="${VPSTOOLS_CF_API_BASE_URL:-https://api.cloudflare.com/client/v4}"
 UPDATE_CACHE_FILE="/tmp/.nginx-site-update-cache-${EUID}"
 UPDATE_CACHE_TTL=86400
 AVAILABLE_UPDATE_VER=""
 
 SSL_BASE_DIR="/etc/nginx/ssl"
+CF_AOP_DIR="${SSL_BASE_DIR}/cf-aop"
 ACME_ENV_FILE="${SSL_BASE_DIR}/.acme.env"
 CF_CRED_FILE="${SSL_BASE_DIR}/.cloudflare.ini"
 SITES_AVAIL="/etc/nginx/sites-available"
@@ -153,10 +155,11 @@ nginx-site.sh v${VERSION} - Nginx 站点与 SSL 证书管理工具
   help, -h, --help            显示此帮助信息
 
 add / edit 可选非交互参数:
-  $0 add  -d <主域名> [-s <附加域名>] [-b <后端地址|端口>] [-m <dns-cf|http>] [-c <0|1|2>] [-p <std|stream>] [-r <0|1|2>]
-  $0 edit -d <主域名> [-b <新后端地址|端口>] [-c <0|1|2>] [-p <std|stream>] [-r <0|1|2>]
+  $0 add  -d <主域名> [-s <附加域名>] [-b <后端地址|端口>] [-m <dns-cf|http>] [-c <0|1|2>] [-a <global|zone|hostname>] [-p <std|stream>] [-r <0|1|2>]
+  $0 edit -d <主域名> [-b <新后端地址|端口>] [-c <0|1|2>] [-a <global|zone|hostname>] [-p <std|stream>] [-r <0|1|2>]
     -b <地址|端口>: 后端地址，支持完整URL、host:port 或纯端口号 (如 8080 -> http://127.0.0.1:8080)
     -c 0|1|2      : CF 回源防护 (0=关闭, 1=仅CF IP, 2=CF IP + mTLS)
+    -a global|zone|hostname : mTLS 作用域 (仅 -c 2 生效，默认 global 全局默认证书)
     -p std|stream : 反代缓冲模式 (std=标准Web缓冲, stream=流媒体/SSE无缓冲)
     -r 0|1|2      : 请求频率限制 (0=不限流, 1=宽松20r/s+50突发, 2=严格5r/s+15突发)
 EOF
@@ -305,6 +308,8 @@ render_vhost_conf() {
     local proxy_profile="$5"
     local rate_limit="$6"
     local cert_dir_name="$7"
+    local aop_mode="${8:-global}"
+    local aop_ca_file="${9:-}"
 
     local vhost_avail="${SITES_AVAIL}/${domain}.conf"
     local proxy_snippet="/etc/nginx/snippets/modern-proxy.conf"
@@ -367,14 +372,27 @@ render_vhost_conf() {
             fi
         fi
     fi
+    local aop_mode_meta="none"
     if [[ "$cf_only" == "1" ]]; then
         cf_protection_block=$'    # 仅允许 Cloudflare 回源 IP 访问\n    if ($is_cloudflare_node = 0) {\n        return 444;\n    }'
     elif [[ "$cf_only" == "2" ]]; then
-        if [[ ! -f "/etc/nginx/snippets/cloudflare-mtls.conf" ]]; then
-            log_error "缺少 /etc/nginx/snippets/cloudflare-mtls.conf，请先运行 nginx-init.sh"
+        aop_mode_meta="$aop_mode"
+        if [[ "$aop_mode" == "global" ]]; then
+            if [[ ! -f "/etc/nginx/snippets/cloudflare-mtls.conf" ]]; then
+                log_error "缺少 /etc/nginx/snippets/cloudflare-mtls.conf，请先运行 nginx-init.sh"
+                return 1
+            fi
+            cf_protection_block=$'    # 仅允许 Cloudflare 回源 IP 访问 + mTLS (Global 默认证书)\n    include /etc/nginx/snippets/cloudflare-mtls.conf;\n    if ($is_cloudflare_node = 0) {\n        return 444;\n    }'
+        elif [[ "$aop_mode" == "zone" || "$aop_mode" == "hostname" ]]; then
+            if [[ -z "$aop_ca_file" || ! -f "$aop_ca_file" ]]; then
+                log_error "缺少自定义 mTLS CA 证书文件: ${aop_ca_file:-未指定}"
+                return 1
+            fi
+            cf_protection_block="    # 仅允许 Cloudflare 回源 IP 访问 + mTLS (${aop_mode} 自定义证书)"$'\n'"    ssl_client_certificate ${aop_ca_file};"$'\n'"    ssl_verify_client      on;"$'\n'"    if (\$is_cloudflare_node = 0) {"$'\n'"        return 444;"$'\n'"    }"
+        else
+            log_error "不支持的 mTLS 作用域: ${aop_mode} (仅支持 global, zone, hostname)"
             return 1
         fi
-        cf_protection_block=$'    # 仅允许 Cloudflare 回源 IP 访问 + mTLS 双向认证\n    include /etc/nginx/snippets/cloudflare-mtls.conf;\n    if ($is_cloudflare_node = 0) {\n        return 444;\n    }'
     elif [[ "$cf_only" != "0" ]]; then
         log_error "不支持的 CF 防护等级: ${cf_only} (仅支持 0, 1, 2)"
         return 1
@@ -388,7 +406,7 @@ render_vhost_conf() {
     [[ "$backend" =~ ^https:// ]] && backend_proto="https"
 
     cat << EOF > "$vhost_avail"
-# Managed by nginx-site.sh v${VERSION} | Backend: ${backend} | CF-Mode: ${cf_only} | Profile: ${proxy_profile} | RateLimit: ${rate_limit}
+# Managed by nginx-site.sh v${VERSION} | Backend: ${backend} | CF-Mode: ${cf_only} | AOP-Mode: ${aop_mode_meta} | Profile: ${proxy_profile} | RateLimit: ${rate_limit}
 server {
     listen 80;
     listen [::]:80;
@@ -431,6 +449,508 @@ ${rl_block:+${rl_block}$'\n'}        proxy_pass ${backend_proto}://${upstream_na
 EOF
 }
 
+normalize_aop_mode() {
+    local raw="$1"
+    local out_var="$2"
+    case "${raw,,}" in
+        1|global)
+            printf -v "$out_var" '%s' "global"
+            ;;
+        2|zone)
+            printf -v "$out_var" '%s' "zone"
+            ;;
+        3|hostname|host)
+            printf -v "$out_var" '%s' "hostname"
+            ;;
+        *)
+            log_error "不支持的 mTLS 作用域: ${raw} (仅支持 global, zone, hostname)"
+            return 1
+            ;;
+    esac
+}
+
+cf_find_zone() {
+    local domain="$1"
+    CF_ZONE_ID=""
+    CF_ZONE_NAME=""
+    CF_ZONE_ERR=""
+
+    if [[ -z "${CF_API_TOKEN:-}" ]]; then
+        CF_ZONE_ERR="no_token"
+        return 1
+    fi
+    if ! command -v curl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+        CF_ZONE_ERR="missing_deps"
+        return 1
+    fi
+
+    local candidate="$domain"
+    while [[ "$candidate" == *.* ]]; do
+        local zresp=""
+        if ! zresp=$(curl -sS --connect-timeout 5 --max-time 10 \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            "${CF_API_BASE_URL}/zones?name=${candidate}&status=active" 2>/dev/null); then
+            CF_ZONE_ERR="network"
+            return 1
+        fi
+        local parsed=""
+        parsed=$(python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("ERR\tinvalid_json")
+    sys.exit(0)
+if not d.get("success"):
+    errs = d.get("errors") or []
+    msg = "; ".join("{}: {}".format(e.get("code"), e.get("message")) for e in errs) if errs else "api_error"
+    print("ERR\t" + msg)
+    sys.exit(0)
+res = d.get("result") or []
+if res:
+    print("OK\t{}\t{}".format(res[0].get("id", ""), res[0].get("name", "")))
+else:
+    print("EMPTY")
+' <<< "$zresp" || true)
+
+        if [[ "$parsed" == OK$'\t'* ]]; then
+            IFS=$'\t' read -r _ CF_ZONE_ID CF_ZONE_NAME <<< "$parsed"
+            return 0
+        elif [[ "$parsed" == ERR$'\t'* ]]; then
+            CF_ZONE_ERR="${parsed#ERR$'\t'}"
+            return 1
+        fi
+        candidate="${candidate#*.}"
+    done
+
+    CF_ZONE_ERR="not_found"
+    return 1
+}
+
+generate_cf_aop_cert_pair() {
+    local target_dir="$1"
+    local cn_label="$2"
+
+    if ! command -v openssl >/dev/null 2>&1; then
+        log_error "未检测到 openssl，无法生成自定义 mTLS 证书"
+        return 1
+    fi
+
+    mkdir -p "$CF_AOP_DIR" "$target_dir"
+    chmod 700 "$CF_AOP_DIR" "$target_dir"
+
+    if [[ -s "${target_dir}/ca.crt" && -s "${target_dir}/client.crt" && -s "${target_dir}/client.key" ]]; then
+        log_ok "复用已有自定义 mTLS 证书: ${target_dir}/"
+        return 0
+    fi
+
+    log_info "正在生成自定义 mTLS CA 与客户端证书 (${target_dir}) ..."
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    local safe_cn="${cn_label:0:40}"
+    local ca_cnf="${tmp_dir}/ca.cnf"
+    local client_ext="${tmp_dir}/client.ext"
+
+    cat << EOF > "$ca_cnf"
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+
+[dn]
+CN = vpstools-aop-ca-${safe_cn}
+
+[v3_ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+EOF
+
+    cat << 'EOF' > "$client_ext"
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = clientAuth
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid,issuer
+EOF
+
+    if ! openssl genrsa -out "${tmp_dir}/ca.key" 2048 >/dev/null 2>&1 || \
+       ! openssl req -x509 -new -nodes -key "${tmp_dir}/ca.key" -sha256 -days 3650 \
+            -config "$ca_cnf" \
+            -out "${tmp_dir}/ca.crt" >/dev/null 2>&1 || \
+       ! openssl genrsa -out "${tmp_dir}/client.key" 2048 >/dev/null 2>&1 || \
+       ! openssl req -new -key "${tmp_dir}/client.key" \
+            -subj "/CN=vpstools-aop-cli-${safe_cn}" \
+            -out "${tmp_dir}/client.csr" >/dev/null 2>&1 || \
+       ! openssl x509 -req -in "${tmp_dir}/client.csr" \
+            -CA "${tmp_dir}/ca.crt" -CAkey "${tmp_dir}/ca.key" -CAcreateserial \
+            -days 3650 -sha256 -extfile "$client_ext" \
+            -out "${tmp_dir}/client.crt" >/dev/null 2>&1; then
+        rm -rf "$tmp_dir"
+        log_error "生成自定义 mTLS 证书失败"
+        return 1
+    fi
+
+    mv -f "${tmp_dir}/ca.crt" "${target_dir}/ca.crt"
+    mv -f "${tmp_dir}/ca.key" "${target_dir}/ca.key"
+    mv -f "${tmp_dir}/client.crt" "${target_dir}/client.crt"
+    mv -f "${tmp_dir}/client.key" "${target_dir}/client.key"
+    chmod 644 "${target_dir}/ca.crt" "${target_dir}/client.crt"
+    chmod 600 "${target_dir}/ca.key" "${target_dir}/client.key"
+    rm -f "${target_dir}/cert_id"
+    rm -rf "$tmp_dir"
+    log_ok "自定义 mTLS 证书已生成 (有效期 10 年): ${target_dir}/"
+}
+
+prepare_cloudflare_aop() {
+    local domain="$1"
+    local aop_mode="${2:-global}"
+    AOP_CA_FILE=""
+    AOP_CERT_DIR=""
+    CF_ZONE_ID=""
+    CF_ZONE_NAME=""
+    CF_ZONE_ERR=""
+
+    if [[ "$aop_mode" == "global" ]]; then
+        return 0
+    elif [[ "$aop_mode" == "zone" ]]; then
+        local zone_key=""
+        if cf_find_zone "$domain"; then
+            zone_key="$CF_ZONE_NAME"
+        else
+            # 无法查询 Zone 时回退取根域名 (末两段)
+            zone_key=$(awk -F. '{if (NF>=2) print $(NF-1)"."$NF; else print $0}' <<< "$domain")
+        fi
+        AOP_CERT_DIR="${CF_AOP_DIR}/zone-${zone_key}"
+        generate_cf_aop_cert_pair "$AOP_CERT_DIR" "zone-${zone_key}" || return 1
+        AOP_CA_FILE="${AOP_CERT_DIR}/ca.crt"
+    elif [[ "$aop_mode" == "hostname" ]]; then
+        AOP_CERT_DIR="${CF_AOP_DIR}/host-${domain}"
+        generate_cf_aop_cert_pair "$AOP_CERT_DIR" "host-${domain}" || return 1
+        AOP_CA_FILE="${AOP_CERT_DIR}/ca.crt"
+    else
+        log_error "不支持的 mTLS 作用域: ${aop_mode}"
+        return 1
+    fi
+}
+
+print_cloudflare_aop_manual_hint() {
+    local domain="$1"
+    local aop_mode="${2:-global}"
+    local aop_dir="${3:-}"
+    printf '%s\n' "${YELLOW}  请手动确认 Cloudflare 配置 (否则访问将返回 400 No required SSL certificate was sent):${NC}"
+    printf '%s\n' "    1) DNS 中 ${CYAN}${domain}${NC} 已开启代理 (橙色小黄云)"
+    printf '%s\n' "    2) SSL/TLS → 概述 → 加密模式设为 ${BOLD}完全(严格) / Full (Strict)${NC}"
+    if [[ "$aop_mode" == "global" ]]; then
+        printf '%s\n' "    3) SSL/TLS → 源服务器 → 开启 ${BOLD}已验证的源服务器拉取 (Authenticated Origin Pulls)${NC}"
+    elif [[ "$aop_mode" == "zone" ]]; then
+        printf '%s\n' "    3) 通过 Cloudflare API 上传区域级客户端证书并开启 /origin_tls_client_auth/settings"
+        if [[ -n "$aop_dir" ]]; then
+            printf '%s\n' "       证书文件: ${CYAN}${aop_dir}/client.crt${NC} | 私钥: ${CYAN}${aop_dir}/client.key${NC}"
+        fi
+    elif [[ "$aop_mode" == "hostname" ]]; then
+        printf '%s\n' "    3) 通过 Cloudflare API 上传主机名级客户端证书并绑定至 ${CYAN}${domain}${NC}"
+        if [[ -n "$aop_dir" ]]; then
+            printf '%s\n' "       证书文件: ${CYAN}${aop_dir}/client.crt${NC} | 私钥: ${CYAN}${aop_dir}/client.key${NC}"
+        fi
+    fi
+}
+
+ensure_cloudflare_aop() {
+    local domain="$1"
+    local aop_mode="${2:-global}"
+    local aop_dir="${3:-}"
+    local server_names="${4:-$domain}"
+
+    log_step ">>> 同步 Cloudflare 侧 Authenticated Origin Pulls (mTLS: ${aop_mode})..."
+
+    if [[ -z "${CF_API_TOKEN:-}" ]]; then
+        log_warn "未配置 CF_API_TOKEN，无法通过 API 自动配置 Cloudflare 侧 mTLS。"
+        print_cloudflare_aop_manual_hint "$domain" "$aop_mode" "$aop_dir"
+        return 0
+    fi
+
+    if ! command -v curl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+        log_warn "缺少 curl 或 python3，跳过 Cloudflare API 自动配置。"
+        print_cloudflare_aop_manual_hint "$domain" "$aop_mode" "$aop_dir"
+        return 0
+    fi
+
+    if [[ -z "${CF_ZONE_ID:-}" ]]; then
+        cf_find_zone "$domain" || true
+    fi
+
+    if [[ -z "${CF_ZONE_ID:-}" ]]; then
+        if [[ "$CF_ZONE_ERR" == "network" ]]; then
+            log_warn "连接 Cloudflare API 失败，无法自动配置 Authenticated Origin Pulls。"
+        elif [[ "$CF_ZONE_ERR" == "not_found" ]]; then
+            log_warn "未在当前 CF_API_TOKEN 权限范围内找到域名 [${domain}] 对应的 Cloudflare Zone。"
+        else
+            log_warn "查询 Cloudflare Zone 失败 (${CF_ZONE_ERR})，请检查 CF_API_TOKEN 权限 (需 Zone → Zone → Read)。"
+        fi
+        print_cloudflare_aop_manual_hint "$domain" "$aop_mode" "$aop_dir"
+        return 0
+    fi
+
+    local zone_id="$CF_ZONE_ID"
+    local zone_name="$CF_ZONE_NAME"
+
+    if [[ "$aop_mode" == "global" ]]; then
+        local sresp=""
+        if ! sresp=$(curl -sS --connect-timeout 5 --max-time 10 \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            "${CF_API_BASE_URL}/zones/${zone_id}/settings/tls_client_auth" 2>/dev/null); then
+            log_warn "查询 Zone [${zone_name}] 的 Authenticated Origin Pulls 状态失败。"
+            print_cloudflare_aop_manual_hint "$domain" "global"
+            return 0
+        fi
+
+        local state_parsed=""
+        state_parsed=$(python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("ERR\tinvalid_json")
+    sys.exit(0)
+if not d.get("success"):
+    errs = d.get("errors") or []
+    msg = "; ".join("{}: {}".format(e.get("code"), e.get("message")) for e in errs) if errs else "api_error"
+    print("ERR\t" + msg)
+    sys.exit(0)
+val = (d.get("result") or {}).get("value", "")
+print("OK\t" + str(val))
+' <<< "$sresp" || true)
+
+        if [[ "$state_parsed" == "OK"$'\t'"on" ]]; then
+            log_ok "Cloudflare Zone [${zone_name}] 已开启 Global Authenticated Origin Pulls (mTLS)。"
+            printf '%s\n' "${DIM}  (请同时确认 DNS 已开启小黄云，且 SSL/TLS 加密模式为 Full (Strict))${NC}"
+            return 0
+        elif [[ "$state_parsed" == ERR$'\t'* ]]; then
+            local get_err="${state_parsed#ERR$'\t'}"
+            log_warn "无法读取 Zone [${zone_name}] 的 Authenticated Origin Pulls 状态 (${get_err})。"
+            log_info "若需自动开启，请为 CF_API_TOKEN 添加权限: Zone → Zone Settings → Edit。"
+            print_cloudflare_aop_manual_hint "$domain" "global"
+            return 0
+        fi
+
+        log_info "检测到 Zone [${zone_name}] 未开启 Global Authenticated Origin Pulls，正在通过 API 自动开启..."
+        local presp=""
+        if ! presp=$(curl -sS --connect-timeout 5 --max-time 10 \
+            -X PATCH \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data '{"value":"on"}' \
+            "${CF_API_BASE_URL}/zones/${zone_id}/settings/tls_client_auth" 2>/dev/null); then
+            log_warn "请求 Cloudflare API 开启 Global Authenticated Origin Pulls 失败。"
+            print_cloudflare_aop_manual_hint "$domain" "global"
+            return 0
+        fi
+
+        local patch_parsed=""
+        patch_parsed=$(python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("ERR\tinvalid_json")
+    sys.exit(0)
+if d.get("success") and (d.get("result") or {}).get("value") == "on":
+    print("OK")
+else:
+    errs = d.get("errors") or []
+    msg = "; ".join("{}: {}".format(e.get("code"), e.get("message")) for e in errs) if errs else "api_error"
+    print("ERR\t" + msg)
+' <<< "$presp" || true)
+
+        if [[ "$patch_parsed" == "OK" ]]; then
+            log_ok "已通过 Cloudflare API 自动为 Zone [${zone_name}] 开启 Global Authenticated Origin Pulls (mTLS)！"
+            log_info "Cloudflare 边缘配置通常需 1~2 分钟生效；请同时确认 DNS 已开启小黄云且 SSL 模式为 Full (Strict)。"
+        else
+            local patch_err="${patch_parsed#ERR$'\t'}"
+            log_warn "自动开启 Global Authenticated Origin Pulls 失败 (${patch_err})。"
+            log_info "若需自动开启，请为 CF_API_TOKEN 添加权限: Zone → Zone Settings → Edit。"
+            print_cloudflare_aop_manual_hint "$domain" "global"
+        fi
+        return 0
+    fi
+
+    # 区域级 (zone) 或 按主机名 (hostname) 自定义证书上传与启用
+    if [[ -z "$aop_dir" || ! -s "${aop_dir}/client.crt" || ! -s "${aop_dir}/client.key" ]]; then
+        log_warn "未找到自定义 mTLS 客户端证书文件: ${aop_dir}"
+        print_cloudflare_aop_manual_hint "$domain" "$aop_mode" "$aop_dir"
+        return 0
+    fi
+
+    local cert_id=""
+    if [[ -s "${aop_dir}/cert_id" ]]; then
+        cert_id=$(tr -d '[:space:]' < "${aop_dir}/cert_id")
+    fi
+
+    local upload_endpoint=""
+    if [[ "$aop_mode" == "zone" ]]; then
+        upload_endpoint="${CF_API_BASE_URL}/zones/${zone_id}/origin_tls_client_auth"
+    else
+        upload_endpoint="${CF_API_BASE_URL}/zones/${zone_id}/origin_tls_client_auth/hostnames/certificates"
+    fi
+
+    if [[ -z "$cert_id" ]]; then
+        log_info "正在上传 ${aop_mode} 自定义客户端证书至 Cloudflare Zone [${zone_name}] ..."
+        local payload=""
+        payload=$(python3 -c '
+import json, sys
+cert = open(sys.argv[1], "r", encoding="utf-8").read()
+key = open(sys.argv[2], "r", encoding="utf-8").read()
+print(json.dumps({"certificate": cert, "private_key": key}))
+' "${aop_dir}/client.crt" "${aop_dir}/client.key")
+
+        local uresp=""
+        if ! uresp=$(curl -sS --connect-timeout 5 --max-time 15 \
+            -X POST \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data "$payload" \
+            "$upload_endpoint" 2>/dev/null); then
+            log_warn "上传自定义客户端证书至 Cloudflare 失败 (网络异常)。"
+            print_cloudflare_aop_manual_hint "$domain" "$aop_mode" "$aop_dir"
+            return 0
+        fi
+
+        local up_parsed=""
+        up_parsed=$(python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("ERR\tinvalid_json")
+    sys.exit(0)
+if d.get("success") and (d.get("result") or {}).get("id"):
+    print("OK\t" + str(d["result"]["id"]))
+else:
+    errs = d.get("errors") or []
+    msg = "; ".join("{}: {}".format(e.get("code"), e.get("message")) for e in errs) if errs else "api_error"
+    print("ERR\t" + msg)
+' <<< "$uresp" || true)
+
+        if [[ "$up_parsed" == OK$'\t'* ]]; then
+            cert_id="${up_parsed#OK$'\t'}"
+            printf '%s\n' "$cert_id" > "${aop_dir}/cert_id"
+            chmod 600 "${aop_dir}/cert_id"
+            log_ok "客户端证书上传成功 (cert_id: ${cert_id})。"
+        else
+            local up_err="${up_parsed#ERR$'\t'}"
+            log_warn "上传自定义客户端证书失败 (${up_err})。"
+            log_info "请确认 CF_API_TOKEN 已授予权限: Zone → SSL and Certificates → Edit。"
+            print_cloudflare_aop_manual_hint "$domain" "$aop_mode" "$aop_dir"
+            return 0
+        fi
+    else
+        log_ok "复用已上传的 Cloudflare 客户端证书 (cert_id: ${cert_id})。"
+    fi
+
+    if [[ "$aop_mode" == "zone" ]]; then
+        local eresp=""
+        if ! eresp=$(curl -sS --connect-timeout 5 --max-time 10 \
+            -X PUT \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data '{"enabled":true}' \
+            "${CF_API_BASE_URL}/zones/${zone_id}/origin_tls_client_auth/settings" 2>/dev/null); then
+            log_warn "启用区域级 Authenticated Origin Pulls 失败 (网络异常)。"
+            print_cloudflare_aop_manual_hint "$domain" "zone" "$aop_dir"
+            return 0
+        fi
+
+        local en_parsed=""
+        en_parsed=$(python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("ERR\tinvalid_json")
+    sys.exit(0)
+if d.get("success") and (d.get("result") or {}).get("enabled") is True:
+    print("OK")
+else:
+    errs = d.get("errors") or []
+    msg = "; ".join("{}: {}".format(e.get("code"), e.get("message")) for e in errs) if errs else "api_error"
+    print("ERR\t" + msg)
+' <<< "$eresp" || true)
+
+        if [[ "$en_parsed" == "OK" ]]; then
+            log_ok "已通过 Cloudflare API 为 Zone [${zone_name}] 启用区域级自定义 mTLS！"
+            log_info "Cloudflare 边缘配置通常需 1~2 分钟生效；请同时确认 DNS 已开启小黄云且 SSL 模式为 Full (Strict)。"
+        else
+            local en_err="${en_parsed#ERR$'\t'}"
+            log_warn "启用区域级自定义 mTLS 失败 (${en_err})。"
+            log_info "请确认 CF_API_TOKEN 已授予权限: Zone → SSL and Certificates → Edit。"
+            print_cloudflare_aop_manual_hint "$domain" "zone" "$aop_dir"
+        fi
+    else
+        # hostname 级绑定 (跳过泛域名通配符，仅绑定具体 FQDN)
+        local bind_payload=""
+        bind_payload=$(python3 -c '
+import json, sys
+cert_id = sys.argv[1]
+names = sys.argv[2].split()
+hosts = [h for h in names if h and "*" not in h]
+if not hosts:
+    sys.exit(1)
+print(json.dumps({"config": [{"enabled": True, "hostname": h, "cert_id": cert_id} for h in hosts]}))
+' "$cert_id" "$server_names" || true)
+
+        if [[ "$server_names" == *"*"* ]]; then
+            log_info "提示: 按主机名 mTLS 仅支持绑定具体 FQDN，已跳过通配符域名。"
+        fi
+
+        if [[ -z "$bind_payload" ]]; then
+            log_warn "未找到可绑定的具体主机名，无法自动启用主机名级 mTLS。"
+            print_cloudflare_aop_manual_hint "$domain" "hostname" "$aop_dir"
+            return 0
+        fi
+
+        local bresp=""
+        if ! bresp=$(curl -sS --connect-timeout 5 --max-time 10 \
+            -X PUT \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data "$bind_payload" \
+            "${CF_API_BASE_URL}/zones/${zone_id}/origin_tls_client_auth/hostnames" 2>/dev/null); then
+            log_warn "绑定主机名级 mTLS 失败 (网络异常)。"
+            print_cloudflare_aop_manual_hint "$domain" "hostname" "$aop_dir"
+            return 0
+        fi
+
+        local bind_parsed=""
+        bind_parsed=$(python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("ERR\tinvalid_json")
+    sys.exit(0)
+if d.get("success"):
+    print("OK")
+else:
+    errs = d.get("errors") or []
+    msg = "; ".join("{}: {}".format(e.get("code"), e.get("message")) for e in errs) if errs else "api_error"
+    print("ERR\t" + msg)
+' <<< "$bresp" || true)
+
+        if [[ "$bind_parsed" == "OK" ]]; then
+            log_ok "已通过 Cloudflare API 为主机名 [${domain}] 绑定并启用按主机名自定义 mTLS！"
+            log_info "Cloudflare 边缘配置通常需 1~2 分钟生效；请同时确认 DNS 已开启小黄云且 SSL 模式为 Full (Strict)。"
+        else
+            local bind_err="${bind_parsed#ERR$'\t'}"
+            log_warn "绑定主机名级 mTLS 失败 (${bind_err})。"
+            log_info "请确认 CF_API_TOKEN 已授予权限: Zone → SSL and Certificates → Edit。"
+            print_cloudflare_aop_manual_hint "$domain" "hostname" "$aop_dir"
+        fi
+    fi
+}
+
 normalize_backend() {
     local raw="$1"
     local out_var="$2"
@@ -469,17 +989,19 @@ cmd_add() {
     local backend=""
     local mode=""
     local cf_only=""
+    local aop_mode=""
     local proxy_profile=""
     local rate_limit=""
     local OPTIND=1
 
-    while getopts "d:s:b:m:c:p:r:" opt; do
+    while getopts "d:s:b:m:c:a:p:r:" opt; do
         case "$opt" in
             d) domain="$OPTARG" ;;
             s) extra_domains="$OPTARG" ;;
             b) backend="$OPTARG" ;;
             m) mode="$OPTARG" ;;
             c) cf_only="$OPTARG" ;;
+            a) aop_mode="$OPTARG" ;;
             p) proxy_profile="$OPTARG" ;;
             r) rate_limit="$OPTARG" ;;
             *) usage ;;
@@ -545,12 +1067,35 @@ cmd_add() {
     fi
 
     if [[ -z "$cf_only" ]]; then
-        printf '%s\n' "${BOLD}5. 请选择源站访问防护策略:${NC}"
-        printf '%s\n' "   ${CYAN}[0]${NC} 不限制，允许任何客户端直连 (默认)"
-        printf '%s\n' "   ${CYAN}[1]${NC} 仅允许 Cloudflare 节点 IP 回源访问"
-        printf '%s\n' "   ${CYAN}[2]${NC} 仅允许 Cloudflare 节点 IP 回源 + 开启 mTLS (Authenticated Origin Pulls)"
-        read -rp "   请选择 [0-2，留空默认 0]: " cf_only
-        cf_only="${cf_only:-0}"
+        if [[ -n "$aop_mode" ]]; then
+            cf_only="2"
+        else
+            printf '%s\n' "${BOLD}5. 请选择源站访问防护策略:${NC}"
+            printf '%s\n' "   ${CYAN}[0]${NC} 不限制，允许任何客户端直连 (默认)"
+            printf '%s\n' "   ${CYAN}[1]${NC} 仅允许 Cloudflare 节点 IP 回源访问"
+            printf '%s\n' "   ${CYAN}[2]${NC} 仅允许 Cloudflare 节点 IP 回源 + 开启 mTLS (Authenticated Origin Pulls)"
+            read -rp "   请选择 [0-2，留空默认 0]: " cf_only
+            cf_only="${cf_only:-0}"
+        fi
+    fi
+
+    if [[ "$cf_only" == "2" ]]; then
+        if [[ -z "$aop_mode" ]]; then
+            if [[ $is_interactive -eq 1 ]]; then
+                printf '%s\n' "${BOLD}   请选择 Cloudflare mTLS 作用域:${NC}"
+                printf '%s\n' "   ${CYAN}[1]${NC} global   : 全局默认证书 (免上传证书，按 Zone 开启，默认)"
+                printf '%s\n' "   ${CYAN}[2]${NC} zone     : 区域级自定义证书 (自动生成私有 CA 并上传至当前 Zone)"
+                printf '%s\n' "   ${CYAN}[3]${NC} hostname : 按主机名自定义证书 (自动生成私有 CA 并仅绑定当前域名)"
+                local aop_choice=""
+                read -rp "   请选择 [1-3 或 global/zone/hostname，留空默认 global]: " aop_choice
+                aop_mode="${aop_choice:-global}"
+            else
+                aop_mode="global"
+            fi
+        fi
+        normalize_aop_mode "$aop_mode" aop_mode || return 1
+    else
+        aop_mode="none"
     fi
 
     if [[ -z "$proxy_profile" ]]; then
@@ -647,22 +1192,35 @@ EOF
     fi
 
     log_step ">>> [3/3] 生成并启用 Nginx 站点配置..."
-    render_vhost_conf "$domain" "$nginx_server_names" "$backend" "$cf_only" "$proxy_profile" "$rate_limit" "$cert_dir_name"
+    AOP_CA_FILE=""
+    AOP_CERT_DIR=""
+    if [[ "$cf_only" == "2" ]]; then
+        prepare_cloudflare_aop "$domain" "$aop_mode" || return 1
+    fi
+
+    render_vhost_conf "$domain" "$nginx_server_names" "$backend" "$cf_only" "$proxy_profile" "$rate_limit" "$cert_dir_name" "$aop_mode" "$AOP_CA_FILE"
 
     if [[ ! -L "$vhost_enab" ]]; then
         ln -sf "$vhost_avail" "$vhost_enab"
     fi
     nginx -t && systemctl reload nginx
 
+    local cf_summary="Mode ${cf_only}"
+    [[ "$cf_only" == "2" ]] && cf_summary="Mode 2 (${aop_mode})"
+
     printf '%s\n' "${GREEN}========================================================${NC}"
     printf '%s\n' "${BOLD}${GREEN}站点 [${domain}] 配置并启用成功！${NC}"
     printf '%s\n' "配置文件 : ${CYAN}${vhost_avail}${NC}"
     printf '%s\n' "后端地址 : ${backend}"
     printf '%s\n' "代理模式 : ${proxy_profile}"
-    printf '%s\n' "CF 防护  : Mode ${cf_only}"
+    printf '%s\n' "CF 防护  : ${cf_summary}"
     printf '%s\n' "限流等级 : Level ${rate_limit}"
     printf '%s\n' "证书路径 : ${SSL_BASE_DIR}/${cert_dir_name}/fullchain.pem"
     printf '%s\n' "${GREEN}========================================================${NC}"
+
+    if [[ "$cf_only" == "2" ]]; then
+        ensure_cloudflare_aop "$domain" "$aop_mode" "$AOP_CERT_DIR" "$nginx_server_names"
+    fi
 }
 
 # ==============================================================================
@@ -672,6 +1230,7 @@ cmd_edit() {
     local domain=""
     local new_backend=""
     local new_cf_only=""
+    local new_aop_mode=""
     local new_profile=""
     local new_ratelimit=""
     local OPTIND=1
@@ -681,11 +1240,12 @@ cmd_edit() {
         shift
     fi
 
-    while getopts "d:b:c:p:r:" opt; do
+    while getopts "d:b:c:a:p:r:" opt; do
         case "$opt" in
             d) domain="$OPTARG" ;;
             b) new_backend="$OPTARG" ;;
             c) new_cf_only="$OPTARG" ;;
+            a) new_aop_mode="$OPTARG" ;;
             p) new_profile="$OPTARG" ;;
             r) new_ratelimit="$OPTARG" ;;
             *) usage ;;
@@ -693,7 +1253,7 @@ cmd_edit() {
     done
 
     local is_interactive=0
-    if [[ -z "$new_backend" && -z "$new_cf_only" && -z "$new_profile" && -z "$new_ratelimit" ]]; then
+    if [[ -z "$new_backend" && -z "$new_cf_only" && -z "$new_aop_mode" && -z "$new_profile" && -z "$new_ratelimit" ]]; then
         is_interactive=1
     fi
 
@@ -712,6 +1272,11 @@ cmd_edit() {
     cur_backend=$(grep -oE 'Backend: [^ ]+' "$vhost_avail" | head -n1 | cut -d' ' -f2 || echo "http://127.0.0.1:8080")
     local cur_cf_mode
     cur_cf_mode=$(grep -oE 'CF-Mode: [0-9]+' "$vhost_avail" | head -n1 | cut -d' ' -f2 || echo "0")
+    local cur_aop_mode
+    cur_aop_mode=$(grep -oE 'AOP-Mode: [^ ]+' "$vhost_avail" | head -n1 | cut -d' ' -f2 || true)
+    if [[ -z "$cur_aop_mode" ]]; then
+        [[ "$cur_cf_mode" == "2" ]] && cur_aop_mode="global" || cur_aop_mode="none"
+    fi
     local cur_profile
     cur_profile=$(grep -oE 'Profile: [^ ]+' "$vhost_avail" | head -n1 | cut -d' ' -f2 || echo "std")
     local cur_ratelimit
@@ -747,6 +1312,21 @@ cmd_edit() {
         read -rp "   请选择 [0-2，留空保持 ${cur_cf_mode}]: " input_cf
         new_cf_only="${input_cf:-$cur_cf_mode}"
 
+        if [[ "$new_cf_only" == "2" ]]; then
+            local def_aop="global"
+            [[ "$cur_aop_mode" != "none" ]] && def_aop="$cur_aop_mode"
+            echo ""
+            printf '%s\n' "${BOLD}   Cloudflare mTLS 作用域 (当前: ${def_aop}):${NC}"
+            printf '%s\n' "   ${CYAN}[1]${NC} global   : 全局默认证书 (免上传证书，按 Zone 开启，默认)"
+            printf '%s\n' "   ${CYAN}[2]${NC} zone     : 区域级自定义证书 (自动生成私有 CA 并上传至当前 Zone)"
+            printf '%s\n' "   ${CYAN}[3]${NC} hostname : 按主机名自定义证书 (自动生成私有 CA 并仅绑定当前域名)"
+            local input_aop=""
+            read -rp "   请选择 [1-3 或 global/zone/hostname，留空保持 ${def_aop}]: " input_aop
+            new_aop_mode="${input_aop:-$def_aop}"
+        else
+            new_aop_mode="none"
+        fi
+
         echo ""
         printf '%s\n' "${BOLD}3. 反向代理工作模式 (当前: ${cur_profile}):${NC}"
         printf '%s\n' "   ${CYAN}[1]${NC} std    : 标准 Web / API 缓冲模式 (8k 缓冲池 + 100M 请求体限制)"
@@ -772,32 +1352,60 @@ cmd_edit() {
         new_ratelimit="${input_rl:-$cur_ratelimit}"
     else
         new_backend="${new_backend:-$cur_backend}"
-        new_cf_only="${new_cf_only:-$cur_cf_mode}"
+        if [[ -z "$new_cf_only" && -n "$new_aop_mode" ]]; then
+            new_cf_only="2"
+        else
+            new_cf_only="${new_cf_only:-$cur_cf_mode}"
+        fi
+        if [[ "$new_cf_only" == "2" ]]; then
+            if [[ -z "$new_aop_mode" ]]; then
+                [[ "$cur_aop_mode" != "none" ]] && new_aop_mode="$cur_aop_mode" || new_aop_mode="global"
+            fi
+        else
+            new_aop_mode="none"
+        fi
         new_profile="${new_profile:-$cur_profile}"
         new_ratelimit="${new_ratelimit:-$cur_ratelimit}"
     fi
 
+    if [[ "$new_cf_only" == "2" ]]; then
+        normalize_aop_mode "$new_aop_mode" new_aop_mode || return 1
+    fi
+
     normalize_backend "$new_backend" new_backend || return 1
 
-    if [[ "$new_backend" == "$cur_backend" && "$new_cf_only" == "$cur_cf_mode" && "$new_profile" == "$cur_profile" && "$new_ratelimit" == "$cur_ratelimit" ]]; then
+    if [[ "$new_backend" == "$cur_backend" && "$new_cf_only" == "$cur_cf_mode" && "$new_aop_mode" == "$cur_aop_mode" && "$new_profile" == "$cur_profile" && "$new_ratelimit" == "$cur_ratelimit" ]]; then
         log_info "配置未发生任何改变，无需更新。"
         return 0
+    fi
+
+    AOP_CA_FILE=""
+    AOP_CERT_DIR=""
+    if [[ "$new_cf_only" == "2" ]]; then
+        prepare_cloudflare_aop "$domain" "$new_aop_mode" || return 1
     fi
 
     local backup_file="${vhost_avail}.bak"
     cp -f "$vhost_avail" "$backup_file"
 
-    if render_vhost_conf "$domain" "$cur_server_names" "$new_backend" "$new_cf_only" "$new_profile" "$new_ratelimit" "$cur_cert_dir_name"; then
+    if render_vhost_conf "$domain" "$cur_server_names" "$new_backend" "$new_cf_only" "$new_profile" "$new_ratelimit" "$cur_cert_dir_name" "$new_aop_mode" "$AOP_CA_FILE"; then
         if nginx -t; then
             systemctl reload nginx
             rm -f "$backup_file"
+            local cur_cf_disp="Mode ${cur_cf_mode}"
+            [[ "$cur_cf_mode" == "2" ]] && cur_cf_disp="Mode 2 (${cur_aop_mode})"
+            local new_cf_disp="Mode ${new_cf_only}"
+            [[ "$new_cf_only" == "2" ]] && new_cf_disp="Mode 2 (${new_aop_mode})"
             printf '%s\n' "${GREEN}========================================================${NC}"
             printf '%s\n' "${BOLD}${GREEN}站点 [${domain}] 配置更新并重载成功！${NC}"
             printf '%s\n' "  后端地址 : ${DIM}${cur_backend}${NC}  ${CYAN}-->${NC}  ${BOLD}${new_backend}${NC}"
-            printf '%s\n' "  CF 防护  : ${DIM}Mode ${cur_cf_mode}${NC}         ${CYAN}-->${NC}  ${BOLD}Mode ${new_cf_only}${NC}"
+            printf '%s\n' "  CF 防护  : ${DIM}${cur_cf_disp}${NC}  ${CYAN}-->${NC}  ${BOLD}${new_cf_disp}${NC}"
             printf '%s\n' "  代理模式 : ${DIM}${cur_profile}${NC}           ${CYAN}-->${NC}  ${BOLD}${new_profile}${NC}"
             printf '%s\n' "  限流等级 : ${DIM}Level ${cur_ratelimit}${NC}        ${CYAN}-->${NC}  ${BOLD}Level ${new_ratelimit}${NC}"
             printf '%s\n' "${GREEN}========================================================${NC}"
+            if [[ "$new_cf_only" == "2" ]]; then
+                ensure_cloudflare_aop "$domain" "$new_aop_mode" "$AOP_CERT_DIR" "$cur_server_names"
+            fi
         else
             log_error "Nginx 配置语法测试失败，正在回滚至修改前配置..."
             mv -f "$backup_file" "$vhost_avail"
@@ -855,12 +1463,13 @@ cmd_remove() {
         log_clean "站点 [${domain}] 的 Nginx 配置已删除。"
     fi
 
-    if [[ -d "${SSL_BASE_DIR}/${domain}" || -d "/etc/letsencrypt/live/${domain}" ]]; then
-        read -rp "${YELLOW}是否同时删除该域名专属的 SSL 证书及 ${SSL_BASE_DIR}/${domain} 目录 [留空默认保留] [y/N]: ${NC}" del_cert
+    if [[ -d "${SSL_BASE_DIR}/${domain}" || -d "/etc/letsencrypt/live/${domain}" || -d "${CF_AOP_DIR}/host-${domain}" ]]; then
+        read -rp "${YELLOW}是否同时删除该域名专属的 SSL/mTLS 证书目录 [留空默认保留] [y/N]: ${NC}" del_cert
         if [[ "${del_cert:-N}" =~ ^[Yy]$ ]]; then
             [[ -d "/etc/letsencrypt/live/${domain}" ]] && certbot delete --cert-name "$domain" --non-interactive || true
             [[ -d "${SSL_BASE_DIR}/${domain}" ]] && rm -rf "${SSL_BASE_DIR:?}/${domain}"
-            log_clean "证书目录 ${SSL_BASE_DIR}/${domain} 已清理。"
+            [[ -d "${CF_AOP_DIR}/host-${domain}" ]] && rm -rf "${CF_AOP_DIR:?}/host-${domain}"
+            log_clean "域名 [${domain}] 专属证书目录已清理。"
         fi
     fi
 }
@@ -917,9 +1526,9 @@ get_cert_expiry_info() {
 }
 
 cmd_list() {
-    printf "\n%s%-24s %-9s %-22s %-7s %-8s %-11s %-18s %-28s%s\n" \
+    printf "\n%s%-24s %-9s %-22s %-7s %-11s %-11s %-18s %-28s%s\n" \
         "${BOLD}${CYAN}" "DOMAIN" "STATUS" "BACKEND" "PROFILE" "CF-MODE" "RATELIMIT" "CERT_EXPIRE" "CERT_PATH" "$NC"
-    printf '%s\n' "${DIM}----------------------------------------------------------------------------------------------------------------------------------------${NC}"
+    printf '%s\n' "${DIM}-------------------------------------------------------------------------------------------------------------------------------------------${NC}"
     shopt -s nullglob
     local files=("${SITES_AVAIL}"/*.conf)
     if [[ ${#files[@]} -eq 0 ]]; then
@@ -942,9 +1551,17 @@ cmd_list() {
         profile=$(grep -oE 'Profile: [^ ]+' "$f" | cut -d' ' -f2 || echo "std")
         local cf_mode
         cf_mode=$(grep -oE 'CF-Mode: [0-9]+' "$f" | cut -d' ' -f2 || echo "0")
+        local aop_mode
+        aop_mode=$(grep -oE 'AOP-Mode: [^ ]+' "$f" | cut -d' ' -f2 || true)
         local cf_label="Off"
         [[ "$cf_mode" == "1" ]] && cf_label="IP-Only"
-        [[ "$cf_mode" == "2" ]] && cf_label="IP+mTLS"
+        if [[ "$cf_mode" == "2" ]]; then
+            case "${aop_mode:-global}" in
+                zone)     cf_label="mTLS(zone)" ;;
+                hostname) cf_label="mTLS(host)" ;;
+                *)        cf_label="IP+mTLS" ;;
+            esac
+        fi
 
         local rl_mode
         rl_mode=$(grep -oE 'RateLimit: [0-9]+' "$f" | cut -d' ' -f2 || echo "0")
@@ -966,7 +1583,7 @@ cmd_list() {
 
         get_cert_expiry_info "$cert_file"
 
-        printf "%-24s %s%-9s%s %-22s %-7s %-8s %-11s %s%-18s%s %s%-28s%s\n" \
+        printf "%-24s %s%-9s%s %-22s %-7s %-11s %-11s %s%-18s%s %s%-28s%s\n" \
             "$domain" "$st_color" "$status" "$NC" "$backend" "$profile" "$cf_label" "$rl_label" \
             "$CERT_EXPIRE_COLOR" "$CERT_EXPIRE_TEXT" "$NC" "$cert_color" "$cert_status" "$NC"
     done

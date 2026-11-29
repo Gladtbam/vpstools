@@ -176,8 +176,17 @@ sudo nginx-site renew
 | `-b` | 反向代理后端地址 | 如 `8080`、`:8080`、`127.0.0.1:8080` 或 `http://127.0.0.1:8080`（纯端口自动补全为 `http://127.0.0.1:<端口>`） |
 | `-m` | 证书验证方式（仅 `add`） | `dns-cf`（Cloudflare DNS-01）/ `http`（Webroot HTTP-01） |
 | `-c` | Cloudflare 回源防护等级 | `0`=关闭，`1`=仅 CF IP，`2`=CF IP + mTLS |
+| `-a` | Cloudflare mTLS 作用域（仅 `-c 2` 生效） | `global`（全局默认证书，默认）、`zone`（区域级自定义证书）、`hostname`（按主机名自定义证书） |
 | `-p` | 反向代理工作模式 | `std`=标准 Web 缓冲，`stream`=流媒体/SSE 无缓冲 |
 | `-r` | 单 IP 请求速率限制等级 | `0`=不限流，`1`=宽松（20r/s），`2`=严格（5r/s） |
+
+### Cloudflare API Token 权限与 mTLS 说明
+
+- **Certbot DNS-01 签发 / 泛域名证书**：Token 需要 `Zone → DNS → Edit` 权限。
+- **mTLS（`CF-Mode 2`）三种模式**（默认 `global`）：
+  - `global`（默认）：使用 Cloudflare 官方默认证书（免上传、免轮换）；Token 具备 `Zone → Zone Settings → Edit` 时自动开启，否则给出控制台手动开启提示。
+  - `zone`（区域级自定义证书）：自动生成私有 CA 与客户端证书存入 `/etc/nginx/ssl/cf-aop/zone-<域名>/`，Token 具备 `Zone → SSL and Certificates → Edit` 时自动上传并启用当前 Zone 的自定义 mTLS。
+  - `hostname`（按主机名自定义证书）：自动生成私有 CA 与客户端证书存入 `/etc/nginx/ssl/cf-aop/host-<域名>/`，Token 具备 `Zone → SSL and Certificates → Edit` 时自动上传并仅绑定至当前具体主机名。
 
 ---
 
@@ -190,6 +199,7 @@ sudo nginx-site renew
 | `/etc/nginx/ssl/.acme.env` | ACME 邮箱与 Cloudflare Token 配置（权限 `600`） |
 | `/etc/nginx/ssl/.cloudflare.ini` | Certbot Cloudflare DNS 插件凭据文件（权限 `600`） |
 | `/etc/nginx/ssl/<域名>/` | 同步后的 `fullchain.pem` 与 `privkey.pem` |
+| `/etc/nginx/ssl/cf-aop/` | `zone` / `hostname` 模式自动生成的自定义 mTLS CA 与客户端证书 |
 | `/etc/nginx/conf.d/00-global-proxy-ssl.conf` | 全局 WebSocket `map`、SSL 会话缓存、Gzip 与限流共享内存池 |
 | `/etc/nginx/conf.d/00-default-reject.conf` | 防 IP 直接扫描默认站点配置（可选开启） |
 | `/etc/nginx/conf.d/01-cloudflare-realip.conf` | Cloudflare 真实 IP 与 `$is_cloudflare_node` 映射 |
