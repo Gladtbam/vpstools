@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.2.1"
+readonly VERSION="1.2.2"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -118,35 +118,49 @@ OLD_EMAIL=""
 OLD_CF_TOKEN=""
 if [[ -f "$ACME_ENV_FILE" ]]; then
     log_info "检测到已存在凭据文件: $ACME_ENV_FILE"
+    printf '%s\n' "${DIM}(提示: 直接回车留空将保持各选项的当前/默认值不变)${NC}"
     # shellcheck source=/dev/null
     source "$ACME_ENV_FILE"
     OLD_EMAIL="${ACME_EMAIL:-}"
     OLD_CF_TOKEN="${CF_API_TOKEN:-}"
 fi
 
-read -rp "1. 请输入 Let's Encrypt 通知邮箱 [${OLD_EMAIL}]: " INPUT_EMAIL
+if [[ -n "$OLD_EMAIL" ]]; then
+    read -rp "1. 请输入 Let's Encrypt 通知邮箱 [当前: ${OLD_EMAIL}，留空保持不变]: " INPUT_EMAIL
+else
+    read -rp "1. 请输入 Let's Encrypt 通知邮箱: " INPUT_EMAIL
+fi
 ACME_EMAIL="${INPUT_EMAIL:-$OLD_EMAIL}"
 if [[ -z "$ACME_EMAIL" ]]; then
     log_error "邮箱不能为空"
     exit 1
 fi
 
-read -rp "2. 请输入 Cloudflare API Token (留空则仅用 HTTP 验证) [${OLD_CF_TOKEN:+已配置}]: " INPUT_CF_TOKEN
-CF_API_TOKEN="${INPUT_CF_TOKEN:-$OLD_CF_TOKEN}"
+if [[ -n "$OLD_CF_TOKEN" ]]; then
+    read -rp "2. 请输入 Cloudflare API Token [当前: 已配置，留空保持不变，输入 clear 清除]: " INPUT_CF_TOKEN
+    if [[ "${INPUT_CF_TOKEN,,}" == "clear" ]]; then
+        CF_API_TOKEN=""
+    else
+        CF_API_TOKEN="${INPUT_CF_TOKEN:-$OLD_CF_TOKEN}"
+    fi
+else
+    read -rp "2. 请输入 Cloudflare API Token [留空则仅用 HTTP 验证]: " INPUT_CF_TOKEN
+    CF_API_TOKEN="${INPUT_CF_TOKEN}"
+fi
 
 if [[ -f "$ANTI_SCAN_CONF" ]]; then
-    read -rp "3. 是否开启防 IP 直接扫描 (阻断未知 SNI 与 80 直连) [当前: 已开启]? [Y/n]: " ENABLE_ANTI_SCAN
+    read -rp "3. 是否开启防 IP 直接扫描 (阻断未知 SNI 与 80 直连) [当前: 已开启，留空保持开启] [Y/n]: " ENABLE_ANTI_SCAN
     ENABLE_ANTI_SCAN="${ENABLE_ANTI_SCAN:-Y}"
 elif [[ -f "$ACME_ENV_FILE" || -f "/etc/nginx/conf.d/00-global-proxy-ssl.conf" ]]; then
-    read -rp "3. 是否开启防 IP 直接扫描 (阻断未知 SNI 与 80 直连) [当前: 已关闭]? [y/N]: " ENABLE_ANTI_SCAN
+    read -rp "3. 是否开启防 IP 直接扫描 (阻断未知 SNI 与 80 直连) [当前: 已关闭，留空保持关闭] [y/N]: " ENABLE_ANTI_SCAN
     ENABLE_ANTI_SCAN="${ENABLE_ANTI_SCAN:-N}"
 else
-    read -rp "3. 是否开启防 IP 直接扫描 (阻断未知 SNI 与 80 直连)? [Y/n]: " ENABLE_ANTI_SCAN
+    read -rp "3. 是否开启防 IP 直接扫描 (阻断未知 SNI 与 80 直连) [留空默认开启] [Y/n]: " ENABLE_ANTI_SCAN
     ENABLE_ANTI_SCAN="${ENABLE_ANTI_SCAN:-Y}"
 fi
 
 if [[ -f "/etc/nginx/conf.d/00-global-proxy-ssl.conf" || -f "/etc/nginx/snippets/modern-ssl.conf" ]]; then
-    read -rp "4. 检测到部分 Nginx 全局配置或模板已存在，是否覆盖更新为最新配置模板? [Y/n]: " OVERWRITE_EXISTING
+    read -rp "4. 检测到部分 Nginx 全局配置或模板已存在，是否覆盖更新为最新配置模板 [留空默认覆盖] [Y/n]: " OVERWRITE_EXISTING
     OVERWRITE_EXISTING="${OVERWRITE_EXISTING:-Y}"
 fi
 
@@ -190,6 +204,9 @@ chmod 600 "$ACME_ENV_FILE"
 if [[ -n "$CF_API_TOKEN" ]]; then
     echo "dns_cloudflare_api_token = ${CF_API_TOKEN}" > "$CF_CRED_FILE"
     chmod 600 "$CF_CRED_FILE"
+elif [[ -f "$CF_CRED_FILE" ]]; then
+    rm -f "$CF_CRED_FILE"
+    printf '%s\n' "${YELLOW}[REMOVE]${NC} 已清除 Cloudflare Token 凭据文件: ${CF_CRED_FILE}"
 fi
 
 if [[ -f /etc/nginx/nginx.conf ]]; then
