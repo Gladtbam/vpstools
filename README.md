@@ -191,11 +191,15 @@ sudo nginx-site renew
 
 ### Cloudflare API Token 权限与 mTLS 说明
 
-- **Certbot DNS-01 签发 / 泛域名证书**：Token 需要 `Zone → DNS → Edit` 权限。
-- **mTLS（`CF-Mode 2`）三种模式**（默认 `global`）：
-  - `global`（默认）：使用 Cloudflare 官方默认证书（免上传、免轮换）；Token 具备 `Zone → Zone Settings → Edit` 时自动开启，否则给出控制台手动开启提示。
-  - `zone`（区域级自定义证书）：自动生成私有 CA 与客户端证书存入 `/etc/nginx/ssl/cf-aop/zone-<域名>/`，Token 具备 `Zone → SSL and Certificates → Edit` 时自动上传并启用当前 Zone 的自定义 mTLS。
-  - `hostname`（按主机名自定义证书）：自动生成私有 CA 与客户端证书存入 `/etc/nginx/ssl/cf-aop/host-<域名>/`，Token 具备 `Zone → SSL and Certificates → Edit` 时自动上传并仅绑定至当前具体主机名。
+在 Cloudflare 控制台（**API 令牌 / API Tokens → 创建自定义令牌**）的**权限策略（编辑策略）**中，先选择目标范围（如 **指定域名**），再勾选对应权限项（也可直接在顶部「搜索权限组」输入名称查找）：
+
+| 功能 | 权限分组 | 权限项 | 勾选级别 |
+| --- | --- | --- | --- |
+| Certbot DNS-01 签发 / 泛域名证书（基础必需） | `DNS & Zones` | `Zone`、`DNS` | `Zone`: `Read`；`DNS`: `Read` + `Edit` |
+| 自动开启 `global` mTLS（默认，官方默认证书免上传） | `DNS & Zones` | `Zone Settings` | `Read` + `Edit` |
+| 自动配置 `zone` / `hostname` 自定义 mTLS（私有 CA） | `Cache & Performance` | `Zone SSL & Certificates` | `Read` + `Edit` |
+
+> 若未配置 Token 或权限不足，`nginx-site` 不会阻塞站点创建/修改，而是给出控制台手动配置指引。
 
 ---
 

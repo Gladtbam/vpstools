@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.5.1"
+readonly VERSION="1.5.2"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -702,7 +702,7 @@ ensure_cloudflare_aop() {
         elif [[ "$CF_ZONE_ERR" == "not_found" ]]; then
             log_warn "未在当前 CF_API_TOKEN 权限范围内找到域名 [${domain}] 对应的 Cloudflare Zone。"
         else
-            log_warn "查询 Cloudflare Zone 失败 (${CF_ZONE_ERR})，请检查 CF_API_TOKEN 权限 (需 Zone → Zone → Read)。"
+            log_warn "查询 Cloudflare Zone 失败 (${CF_ZONE_ERR})，请检查 CF_API_TOKEN 权限 (需 DNS & Zones → Zone: Read)。"
         fi
         print_cloudflare_aop_manual_hint "$domain" "$aop_mode" "$aop_dir"
         return 0
@@ -746,7 +746,7 @@ print("OK\t" + str(val))
         elif [[ "$state_parsed" == ERR$'\t'* ]]; then
             local get_err="${state_parsed#ERR$'\t'}"
             log_warn "无法读取 Zone [${zone_name}] 的 Authenticated Origin Pulls 状态 (${get_err})。"
-            log_info "若需自动开启，请为 CF_API_TOKEN 添加权限: Zone → Zone Settings → Edit。"
+            log_info "若需自动开启，请为 CF_API_TOKEN 勾选权限: DNS & Zones → Zone Settings (Read + Edit)。"
             print_cloudflare_aop_manual_hint "$domain" "global"
             return 0
         fi
@@ -786,7 +786,7 @@ else:
         else
             local patch_err="${patch_parsed#ERR$'\t'}"
             log_warn "自动开启 Global Authenticated Origin Pulls 失败 (${patch_err})。"
-            log_info "若需自动开启，请为 CF_API_TOKEN 添加权限: Zone → Zone Settings → Edit。"
+            log_info "若需自动开启，请为 CF_API_TOKEN 勾选权限: DNS & Zones → Zone Settings (Read + Edit)。"
             print_cloudflare_aop_manual_hint "$domain" "global"
         fi
         return 0
@@ -857,7 +857,7 @@ else:
         else
             local up_err="${up_parsed#ERR$'\t'}"
             log_warn "上传自定义客户端证书失败 (${up_err})。"
-            log_info "请确认 CF_API_TOKEN 已授予权限: Zone → SSL and Certificates → Edit。"
+            log_info "请确认 CF_API_TOKEN 已勾选权限: Cache & Performance → Zone SSL & Certificates (Read + Edit)。"
             print_cloudflare_aop_manual_hint "$domain" "$aop_mode" "$aop_dir"
             return 0
         fi
@@ -900,7 +900,7 @@ else:
         else
             local en_err="${en_parsed#ERR$'\t'}"
             log_warn "启用区域级自定义 mTLS 失败 (${en_err})。"
-            log_info "请确认 CF_API_TOKEN 已授予权限: Zone → SSL and Certificates → Edit。"
+            log_info "请确认 CF_API_TOKEN 已勾选权限: Cache & Performance → Zone SSL & Certificates (Read + Edit)。"
             print_cloudflare_aop_manual_hint "$domain" "zone" "$aop_dir"
         fi
     else
@@ -960,7 +960,7 @@ else:
         else
             local bind_err="${bind_parsed#ERR$'\t'}"
             log_warn "绑定主机名级 mTLS 失败 (${bind_err})。"
-            log_info "请确认 CF_API_TOKEN 已授予权限: Zone → SSL and Certificates → Edit。"
+            log_info "请确认 CF_API_TOKEN 已勾选权限: Cache & Performance → Zone SSL & Certificates (Read + Edit)。"
             print_cloudflare_aop_manual_hint "$domain" "hostname" "$aop_dir"
         fi
     fi
