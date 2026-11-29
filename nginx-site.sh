@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.6.1"
+readonly VERSION="1.7.0"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -38,6 +38,7 @@ ACME_ENV_FILE="${SSL_BASE_DIR}/.acme.env"
 CF_CRED_FILE="${SSL_BASE_DIR}/.cloudflare.ini"
 SITES_AVAIL="/etc/nginx/sites-available"
 SITES_ENAB="/etc/nginx/sites-enabled"
+LOG_DIR="${VPSTOOLS_LOG_DIR:-/var/log/nginx}"
 
 compare_versions() {
     local v1="$1"
@@ -148,6 +149,7 @@ nginx-site.sh v${VERSION} - Nginx 站点与 SSL 证书管理工具
   disable [主域名]            禁用站点 (不传域名则弹出交互列表选择)
   remove  [主域名]            删除站点 (不传域名则弹出交互列表选择)
   list                        列出当前所有站点状态、代理模式、防护、限流、证书有效期与路径
+  logs    [主域名] [类型]     实时查看站点独立日志 (类型: all|access|error，默认 all，支持 -n <行数>)
   renew                       手动触发所有证书续期检测并同步至 ${SSL_BASE_DIR}
   config                      查看/修改 ACME 邮箱与 Cloudflare Token 并在线检测有效性
   check-update                检测远程是否有新版本 (无需 root)
@@ -201,7 +203,7 @@ if [[ ! -d "$SSL_BASE_DIR" || ! -f "$ACME_ENV_FILE" ]]; then
     exit 1
 fi
 
-for dir in "$SITES_AVAIL" "$SITES_ENAB" "/etc/nginx/snippets"; do
+for dir in "$SITES_AVAIL" "$SITES_ENAB" "/etc/nginx/snippets" "$LOG_DIR"; do
     [[ ! -d "$dir" ]] && mkdir -p "$dir"
 done
 
@@ -422,12 +424,19 @@ render_vhost_conf() {
     local backend_proto="http"
     [[ "$backend" =~ ^https:// ]] && backend_proto="https"
 
+    local access_log_file="${LOG_DIR}/${domain}.access.log"
+    local error_log_file="${LOG_DIR}/${domain}.error.log"
+    [[ ! -d "$LOG_DIR" ]] && mkdir -p "$LOG_DIR"
+
     cat << EOF > "$vhost_avail"
 # Managed by nginx-site.sh v${VERSION} | Backend: ${backend} | CF-Mode: ${cf_only} | AOP-Mode: ${aop_mode_meta} | Profile: ${proxy_profile} | RateLimit: ${rate_limit}
 server {
     listen 80;
     listen [::]:80;
     server_name ${nginx_server_names};
+
+    access_log ${access_log_file};
+    error_log  ${error_log_file} warn;
 
     location ^~ /.well-known/acme-challenge/ {
         root ${WEBROOT};
@@ -451,6 +460,9 @@ server {
     ${http2_dir}
 
     server_name ${nginx_server_names};
+
+    access_log ${access_log_file};
+    error_log  ${error_log_file} warn;
 
     ssl_certificate     ${SSL_BASE_DIR}/${cert_dir_name}/fullchain.pem;
     ssl_certificate_key ${SSL_BASE_DIR}/${cert_dir_name}/privkey.pem;
@@ -1284,6 +1296,7 @@ EOF
     printf '%s\n' "CF 防护  : ${cf_summary}"
     printf '%s\n' "限流等级 : Level ${rate_limit}"
     printf '%s\n' "证书路径 : ${SSL_BASE_DIR}/${cert_dir_name}/fullchain.pem"
+    printf '%s\n' "独立日志 : ${LOG_DIR}/${domain}.access.log | ${LOG_DIR}/${domain}.error.log"
     printf '%s\n' "${GREEN}========================================================${NC}"
 
     if [[ "$cf_only" == "2" ]]; then
@@ -1443,8 +1456,22 @@ cmd_edit() {
     normalize_backend "$new_backend" new_backend || return 1
 
     if [[ "$new_backend" == "$cur_backend" && "$new_cf_only" == "$cur_cf_mode" && "$new_aop_mode" == "$cur_aop_mode" && "$new_profile" == "$cur_profile" && "$new_ratelimit" == "$cur_ratelimit" ]]; then
-        log_info "配置未发生任何改变，无需更新。"
-        return 0
+        if ! grep -Eq '^[[:space:]]*access_log[[:space:]]+' "$vhost_avail"; then
+            local enable_logs=""
+            if [[ $is_interactive -eq 1 ]]; then
+                read -rp "检测到该站点尚未配置独立日志，是否按当前参数重新生成配置以启用独立日志 [留空默认启用] [Y/n]: " enable_logs
+                if [[ ! "${enable_logs:-Y}" =~ ^[Yy]$ ]]; then
+                    log_info "配置未发生任何改变，无需更新。"
+                    return 0
+                fi
+            else
+                log_info "配置未发生任何改变，无需更新。"
+                return 0
+            fi
+        else
+            log_info "配置未发生任何改变，无需更新。"
+            return 0
+        fi
     fi
 
     AOP_CA_FILE=""
@@ -1549,6 +1576,17 @@ cmd_remove() {
             [[ -d "${SSL_BASE_DIR}/${domain}" ]] && rm -rf "${SSL_BASE_DIR:?}/${domain}"
             [[ -d "${CF_AOP_DIR}/host-${domain}" ]] && rm -rf "${CF_AOP_DIR:?}/host-${domain}"
             log_clean "域名 [${domain}] 专属证书目录已清理。"
+        fi
+    fi
+
+    shopt -s nullglob
+    local site_logs=("${LOG_DIR}/${domain}.access.log"* "${LOG_DIR}/${domain}.error.log"*)
+    shopt -u nullglob
+    if [[ ${#site_logs[@]} -gt 0 ]]; then
+        read -rp "${YELLOW}是否同时删除该站点的独立日志文件 (${#site_logs[@]} 个) [留空默认保留] [y/N]: ${NC}" del_logs
+        if [[ "${del_logs:-N}" =~ ^[Yy]$ ]]; then
+            rm -f "${site_logs[@]}"
+            log_clean "站点 [${domain}] 独立日志文件已清理。"
         fi
     fi
 }
@@ -1667,6 +1705,135 @@ cmd_list() {
             "$CERT_EXPIRE_COLOR" "$CERT_EXPIRE_TEXT" "$NC" "$cert_color" "$cert_status" "$NC"
     done
     echo ""
+}
+
+cmd_logs() {
+    local domain=""
+    local log_type=""
+    local lines="50"
+    local is_interactive=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -t|--type)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    log_error "-t 需要指定日志类型 (all|access|error)"
+                    return 1
+                fi
+                log_type="$2"
+                shift 2
+                ;;
+            -n|--lines)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    log_error "-n 需要指定显示行数"
+                    return 1
+                fi
+                lines="$2"
+                shift 2
+                ;;
+            -*)
+                log_error "未知参数: $1"
+                return 1
+                ;;
+            *)
+                if [[ -z "$domain" ]]; then
+                    domain="$1"
+                elif [[ -z "$log_type" ]]; then
+                    log_type="$1"
+                else
+                    log_error "多余参数: $1"
+                    return 1
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    if [[ ! "$lines" =~ ^[0-9]+$ ]] || (( lines < 1 )); then
+        log_error "行数必须是正整数: ${lines}"
+        return 1
+    fi
+
+    if [[ -z "$domain" ]]; then
+        is_interactive=1
+        select_site_interactive "all" "请选择要【查看实时日志】的站点" || return 0
+        domain="$SELECTED_DOMAIN"
+    fi
+
+    local vhost_avail="${SITES_AVAIL}/${domain}.conf"
+    if [[ ! -f "$vhost_avail" ]]; then
+        log_error "站点配置文件不存在: ${vhost_avail}"
+        return 1
+    fi
+
+    if [[ -z "$log_type" ]]; then
+        if [[ $is_interactive -eq 1 ]]; then
+            printf '%s\n' "${BOLD}请选择要查看的日志类型:${NC}"
+            printf '%s\n' "  ${CYAN}[1]${NC} all    : 同时查看 access + error 实时日志 (默认)"
+            printf '%s\n' "  ${CYAN}[2]${NC} access : 仅查看访问日志 (access.log)"
+            printf '%s\n' "  ${CYAN}[3]${NC} error  : 仅查看错误日志 (error.log)"
+            local lt_choice=""
+            read -rp "请选择 [1-3 或 all/access/error，留空默认 all]: " lt_choice
+            log_type="${lt_choice:-all}"
+        else
+            log_type="all"
+        fi
+    fi
+
+    case "${log_type,,}" in
+        1|all)    log_type="all" ;;
+        2|access) log_type="access" ;;
+        3|error)  log_type="error" ;;
+        *)
+            log_error "不支持的日志类型: ${log_type} (仅支持 all, access, error)"
+            return 1
+            ;;
+    esac
+
+    local access_log=""
+    local error_log=""
+    access_log=$(sed -nE 's/^[[:space:]]*access_log[[:space:]]+([^[:space:];]+).*/\1/p' "$vhost_avail" | head -n1 || true)
+    error_log=$(sed -nE 's/^[[:space:]]*error_log[[:space:]]+([^[:space:];]+).*/\1/p' "$vhost_avail" | head -n1 || true)
+
+    if [[ -z "$access_log" && -z "$error_log" ]]; then
+        log_warn "站点 [${domain}] 尚未配置独立日志 (旧版配置)，将回退查看全局日志。"
+        log_info "提示: 可运行 ${CYAN}sudo nginx-site edit ${domain}${NC} 重新生成配置以启用该站点独立日志。"
+        access_log="${LOG_DIR}/access.log"
+        error_log="${LOG_DIR}/error.log"
+    else
+        [[ -z "$access_log" || "$access_log" == "off" ]] && access_log="${LOG_DIR}/${domain}.access.log"
+        [[ -z "$error_log" ]] && error_log="${LOG_DIR}/${domain}.error.log"
+    fi
+
+    local target_files=()
+    case "$log_type" in
+        all)    target_files=("$access_log" "$error_log") ;;
+        access) target_files=("$access_log") ;;
+        error)  target_files=("$error_log") ;;
+    esac
+
+    printf '%s\n' "${CYAN}========================================================${NC}"
+    printf '%s\n' "${BOLD}${CYAN}站点 [${domain}] 实时日志 (${log_type}，最近 ${lines} 行)${NC}"
+    for lf in "${target_files[@]}"; do
+        if [[ -f "$lf" ]]; then
+            printf '%s\n' "  日志路径: ${CYAN}${lf}${NC}"
+        else
+            printf '%s\n' "  日志路径: ${YELLOW}${lf} (等待创建/写入)${NC}"
+        fi
+    done
+    printf '%s\n' "${DIM}  按 Ctrl+C 退出实时日志查看并返回${NC}"
+    printf '%s\n' "${CYAN}========================================================${NC}"
+
+    local old_int_trap=""
+    old_int_trap=$(trap -p INT || true)
+    trap 'echo ""' INT
+    tail -n "$lines" -F "${target_files[@]}" 2>/dev/null || true
+    if [[ -n "$old_int_trap" ]]; then
+        eval "$old_int_trap"
+    else
+        trap - INT
+    fi
+    log_info "已退出实时日志查看。"
 }
 
 cmd_renew() {
@@ -2049,19 +2216,20 @@ interactive_menu() {
             printf '%s\n' "${YELLOW}      [发现新版本 v${AVAILABLE_UPDATE_VER}，选择 [9] 即可升级]${NC}"
         fi
         printf '%s\n' "${CYAN}========================================================${NC}"
-        printf '%s\n' "  ${CYAN}[1]${NC} 查看所有站点状态列表 ${DIM}(list)${NC}"
-        printf '%s\n' "  ${CYAN}[2]${NC} 新增站点并配置/签发证书 ${DIM}(add)${NC}"
-        printf '%s\n' "  ${CYAN}[3]${NC} 修改已有站点配置参数 ${DIM}(edit)${NC}"
-        printf '%s\n' "  ${CYAN}[4]${NC} 启用已禁用站点 ${DIM}(enable)${NC}"
-        printf '%s\n' "  ${CYAN}[5]${NC} 禁用运行中站点 ${DIM}(disable)${NC}"
-        printf '%s\n' "  ${CYAN}[6]${NC} 删除站点或清理证书 ${DIM}(remove)${NC}"
-        printf '%s\n' "  ${CYAN}[7]${NC} 手动触发证书续期与同步 ${DIM}(renew)${NC}"
-        printf '%s\n' "  ${CYAN}[8]${NC} 测试配置并重载 Nginx ${DIM}(nginx -t && reload)${NC}"
-        printf '%s\n' "  ${CYAN}[9]${NC} 检查并升级脚本 ${DIM}(update)${NC}"
+        printf '%s\n' "  ${CYAN}[1]${NC}  查看所有站点状态列表 ${DIM}(list)${NC}"
+        printf '%s\n' "  ${CYAN}[2]${NC}  新增站点并配置/签发证书 ${DIM}(add)${NC}"
+        printf '%s\n' "  ${CYAN}[3]${NC}  修改已有站点配置参数 ${DIM}(edit)${NC}"
+        printf '%s\n' "  ${CYAN}[4]${NC}  启用已禁用站点 ${DIM}(enable)${NC}"
+        printf '%s\n' "  ${CYAN}[5]${NC}  禁用运行中站点 ${DIM}(disable)${NC}"
+        printf '%s\n' "  ${CYAN}[6]${NC}  删除站点或清理证书 ${DIM}(remove)${NC}"
+        printf '%s\n' "  ${CYAN}[7]${NC}  手动触发证书续期与同步 ${DIM}(renew)${NC}"
+        printf '%s\n' "  ${CYAN}[8]${NC}  测试配置并重载 Nginx ${DIM}(nginx -t && reload)${NC}"
+        printf '%s\n' "  ${CYAN}[9]${NC}  检查并升级脚本 ${DIM}(update)${NC}"
         printf '%s\n' "  ${CYAN}[10]${NC} 修改邮箱与 Cloudflare Token ${DIM}(config)${NC}"
-        printf '%s\n' "  ${DIM}[0] 退出面板${NC}"
+        printf '%s\n' "  ${CYAN}[11]${NC} 查看站点实时日志 ${DIM}(logs)${NC}"
+        printf '%s\n' "  ${DIM}[0]  退出面板${NC}"
         printf '%s\n' "${DIM}--------------------------------------------------------${NC}"
-        read -rp "请选择操作编号 [0-10]: " action
+        read -rp "请选择操作编号 [0-11]: " action
         case "${action:-}" in
             1) cmd_list ;;
             2) cmd_add || true ;;
@@ -2073,8 +2241,9 @@ interactive_menu() {
             8) reload_nginx || true ;;
             9) cmd_update || true ;;
             10) cmd_config || true ;;
+            11) cmd_logs || true ;;
             0|q|Q) log_info "已退出管理面板。"; exit 0 ;;
-            *) log_warn "无效选项，请输入 0 到 10 之间的数字。" ;;
+            *) log_warn "无效选项，请输入 0 到 11 之间的数字。" ;;
         esac
     done
 }
@@ -2091,6 +2260,7 @@ else
         disable) cmd_disable "$@" ;;
         remove)  cmd_remove "$@" ;;
         list)    cmd_list ;;
+        logs)    cmd_logs "$@" ;;
         renew)   cmd_renew ;;
         config)  cmd_config "$@" ;;
         update)  cmd_update ;;

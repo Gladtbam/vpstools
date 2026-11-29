@@ -172,6 +172,10 @@ sudo nginx-site enable  [主域名]
 sudo nginx-site disable [主域名]
 sudo nginx-site remove  [主域名]
 
+# 实时查看站点独立日志（支持 all / access / error，默认 all，按 Ctrl+C 退出）
+sudo nginx-site logs
+sudo nginx-site logs app.example.com error -n 100
+
 # 手动触发所有证书续期检测并同步至 /etc/nginx/ssl/
 sudo nginx-site renew
 
@@ -222,6 +226,8 @@ sudo nginx-site config -t clear
 | `/etc/nginx/conf.d/00-default-reject.conf` | 防 IP 直接扫描默认站点配置（可选开启） |
 | `/etc/nginx/conf.d/01-cloudflare-realip.conf` | Cloudflare 真实 IP 与 `$is_cloudflare_node` 映射 |
 | `/etc/nginx/snippets/*.conf` | SSL、反代、限流、Cloudflare mTLS 配置片段 |
+| `/var/log/nginx/<域名>.access.log` | 站点独立访问日志（自动兼容系统 logrotate 轮转） |
+| `/var/log/nginx/<域名>.error.log` | 站点独立错误日志（`warn` 级别，自动兼容系统 logrotate 轮转） |
 | `/etc/letsencrypt/renewal-hooks/deploy/00-sync-nginx-ssl.sh` | 证书续期自动同步与 Nginx 重载钩子 |
 
 ---
