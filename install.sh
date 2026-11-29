@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.2.1"
+readonly VERSION="1.3.0"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -29,7 +29,11 @@ REPO_REF="${VPSTOOLS_REPO_REF:-main}"
 RAW_BASE_URL="${VPSTOOLS_RAW_BASE_URL:-}"
 
 INSTALL_DIR="/usr/local/bin"
-ACME_ENV_FILE="/etc/nginx/ssl/.acme.env"
+NGINX_DIR="${VPSTOOLS_NGINX_DIR:-/etc/nginx}"
+LETSENCRYPT_DIR="${VPSTOOLS_LETSENCRYPT_DIR:-/etc/letsencrypt}"
+WEBROOT_DIR="${VPSTOOLS_WEBROOT_DIR:-/var/www/_letsencrypt}"
+CRON_WEEKLY_DIR="${VPSTOOLS_CRON_WEEKLY_DIR:-/etc/cron.weekly}"
+ACME_ENV_FILE="${NGINX_DIR}/ssl/.acme.env"
 
 SKIP_INIT=0
 INIT_ONLY=0
@@ -60,7 +64,7 @@ install.sh v${VERSION} - vpstools (nginx-init + nginx-site) 安装与升级脚�
   --ref <branch|tag>     指定远程仓库分支或标签 (默认: ${REPO_REF})
   --install-dir <dir>    指定 nginx-site 安装目录 (默认: ${INSTALL_DIR})
   -y, --yes              自动确认覆盖/降级/重新运行提示
-  --uninstall            卸载已安装的 nginx-site 命令 (保留 Nginx 配置与证书)
+  --uninstall            逐级交互卸载 (第1级命令与缓存 -> 第2级辅助与凭据 -> 第3级配置与模板 -> 第4级证书目录)
   -v, --version          显示脚本版本号
   -h, --help             显示此帮助信息
 
@@ -337,14 +341,192 @@ resolve_script() {
 
 do_uninstall() {
     local target_bin="${INSTALL_DIR}/nginx-site"
+    local ssl_dir="${NGINX_DIR}/ssl"
+    local sites_avail="${NGINX_DIR}/sites-available"
+    local sites_enab="${NGINX_DIR}/sites-enabled"
+    local conf_d="${NGINX_DIR}/conf.d"
+    local snippets_dir="${NGINX_DIR}/snippets"
 
+    # ------------------------------------------------------------------
+    # 第 1 级：卸载管理命令与临时更新缓存 (默认执行)
+    # ------------------------------------------------------------------
+    log_step ">>> [第 1 级] 清理 nginx-site 命令与临时缓存..."
+    local l1_removed=0
     if [[ -f "$target_bin" || -L "$target_bin" ]]; then
         rm -f "$target_bin"
         printf '%s\n' "${YELLOW}[REMOVE]${NC} 已删除: ${target_bin}"
-        log_ok "nginx-site 卸载完成 (Nginx 站点配置与 SSL 证书已保留)。"
-    else
-        log_info "未在 ${INSTALL_DIR} 中检测到已安装的 nginx-site。"
+        l1_removed=1
     fi
+
+    shopt -s nullglob
+    local cache_files=(/tmp/.nginx-site-update-cache-*)
+    shopt -u nullglob
+    for cf in "${cache_files[@]}"; do
+        rm -f "$cf"
+        printf '%s\n' "${YELLOW}[REMOVE]${NC} 已删除缓存: ${cf}"
+        l1_removed=1
+    done
+
+    if [[ $l1_removed -eq 0 ]]; then
+        log_info "未在 ${INSTALL_DIR} 检测到已安装的 nginx-site 或缓存文件。"
+    else
+        log_ok "第 1 级清理完成。"
+    fi
+
+    if [[ $AUTO_YES -eq 1 ]]; then
+        log_info "已指定 -y，仅执行第 1 级安全卸载，其余脚本、配置与证书均已保留。"
+        return 0
+    fi
+
+    # ------------------------------------------------------------------
+    # 第 2 级：辅助脚本、定时任务与初始化凭据 (不影响线上站点运行)
+    # ------------------------------------------------------------------
+    local l2_candidates=(
+        "${INSTALL_DIR}/update-cf-ips.sh"
+        "${CRON_WEEKLY_DIR}/update-cf-ips"
+        "${LETSENCRYPT_DIR}/renewal-hooks/deploy/00-sync-nginx-ssl.sh"
+        "${ssl_dir}/.acme.env"
+        "${ssl_dir}/.cloudflare.ini"
+    )
+    local l2_existing=()
+    for p in "${l2_candidates[@]}"; do
+        if [[ -e "$p" || -L "$p" ]]; then
+            l2_existing+=("$p")
+        fi
+    done
+
+    if [[ ${#l2_existing[@]} -gt 0 ]]; then
+        echo ""
+        log_step ">>> [第 2 级] 检测到以下辅助脚本、定时任务与凭据文件:"
+        for p in "${l2_existing[@]}"; do
+            printf '%s\n' "  - ${p}"
+        done
+        local ans_l2=""
+        prompt_read "是否继续第 2 级清理 (不影响当前已运行的站点) [留空停止并保留其余内容] [y/N]: " ans_l2
+        if [[ ! "${ans_l2:-N}" =~ ^[Yy]$ ]]; then
+            log_ok "卸载结束：已完成第 1 级清理，其余配置与证书均已保留。"
+            return 0
+        fi
+        for p in "${l2_existing[@]}"; do
+            rm -f "$p"
+            printf '%s\n' "${YELLOW}[REMOVE]${NC} 已删除: ${p}"
+        done
+        log_ok "第 2 级清理完成。"
+    fi
+
+    # ------------------------------------------------------------------
+    # 第 3 级：脚本托管的站点配置 + 全局 Nginx 基线配置与模板片段
+    # ------------------------------------------------------------------
+    local managed_sites=()
+    if [[ -d "$sites_avail" ]]; then
+        shopt -s nullglob
+        local avail_files=("${sites_avail}"/*.conf)
+        shopt -u nullglob
+        for f in "${avail_files[@]}"; do
+            if grep -q '^# Managed by nginx-site\.sh' "$f" 2>/dev/null; then
+                managed_sites+=("$(basename "$f" .conf)")
+            fi
+        done
+    fi
+
+    local l3_global_candidates=(
+        "${conf_d}/00-global-proxy-ssl.conf"
+        "${conf_d}/00-default-reject.conf"
+        "${conf_d}/01-cloudflare-realip.conf"
+        "${conf_d}/99-sites-enabled.conf"
+        "${snippets_dir}/modern-ssl.conf"
+        "${snippets_dir}/modern-proxy.conf"
+        "${snippets_dir}/stream-proxy.conf"
+        "${snippets_dir}/ratelimit-normal.conf"
+        "${snippets_dir}/ratelimit-strict.conf"
+        "${snippets_dir}/cloudflare-mtls.conf"
+    )
+    local l3_global_existing=()
+    for p in "${l3_global_candidates[@]}"; do
+        if [[ -e "$p" || -L "$p" ]]; then
+            l3_global_existing+=("$p")
+        fi
+    done
+
+    if [[ ${#managed_sites[@]} -gt 0 || ${#l3_global_existing[@]} -gt 0 ]]; then
+        echo ""
+        log_step ">>> [第 3 级] 检测到以下托管站点配置与全局 Nginx 基线模板:"
+        if [[ ${#managed_sites[@]} -gt 0 ]]; then
+            printf '%s\n' "  ${BOLD}由 nginx-site.sh 托管的站点 (${#managed_sites[@]} 个，不会触碰手写站点):${NC}"
+            for d in "${managed_sites[@]}"; do
+                printf '%s\n' "    - ${d} (${sites_avail}/${d}.conf)"
+            done
+        fi
+        if [[ ${#l3_global_existing[@]} -gt 0 ]]; then
+            printf '%s\n' "  ${BOLD}全局基线配置与模板片段 (${#l3_global_existing[@]} 个):${NC}"
+            for p in "${l3_global_existing[@]}"; do
+                printf '%s\n' "    - ${p}"
+            done
+        fi
+
+        local ans_l3=""
+        prompt_read "${YELLOW}是否继续第 3 级清理 (将停止这些托管站点并移除全局模板) [留空停止并保留其余内容] [y/N]: ${NC}" ans_l3
+        if [[ ! "${ans_l3:-N}" =~ ^[Yy]$ ]]; then
+            log_ok "卸载结束：已保留 Nginx 站点配置、全局模板与 SSL 证书。"
+            return 0
+        fi
+
+        for d in "${managed_sites[@]}"; do
+            if [[ -L "${sites_enab}/${d}.conf" || -f "${sites_enab}/${d}.conf" ]]; then
+                rm -f "${sites_enab}/${d}.conf"
+                printf '%s\n' "${YELLOW}[REMOVE]${NC} 已禁用站点: ${sites_enab}/${d}.conf"
+            fi
+            rm -f "${sites_avail}/${d}.conf"
+            printf '%s\n' "${YELLOW}[REMOVE]${NC} 已删除配置: ${sites_avail}/${d}.conf"
+        done
+
+        for p in "${l3_global_existing[@]}"; do
+            rm -f "$p"
+            printf '%s\n' "${YELLOW}[REMOVE]${NC} 已删除: ${p}"
+        done
+
+        if command -v nginx >/dev/null 2>&1; then
+            if nginx -t >/dev/null 2>&1; then
+                systemctl reload nginx >/dev/null 2>&1 || true
+                log_ok "Nginx 配置校验通过并已重载。"
+            else
+                log_warn "Nginx 配置校验未通过 (可能有其他自定义站点引用了已删除的模板)，请运行 nginx -t 检查。"
+            fi
+        fi
+        log_ok "第 3 级清理完成。"
+    fi
+
+    # ------------------------------------------------------------------
+    # 第 4 级：清理 /etc/nginx/ssl (同步证书/CA/mTLS) 与 ACME Webroot
+    # ------------------------------------------------------------------
+    local l4_existing=()
+    [[ -d "$ssl_dir" ]] && l4_existing+=("$ssl_dir")
+    [[ -d "$WEBROOT_DIR" ]] && l4_existing+=("$WEBROOT_DIR")
+
+    if [[ ${#l4_existing[@]} -gt 0 ]]; then
+        echo ""
+        log_step ">>> [第 4 级] 检测到以下证书同步目录与 ACME 验证目录:"
+        for p in "${l4_existing[@]}"; do
+            printf '%s\n' "  - ${p}"
+        done
+        printf '%s\n' "${DIM}  (注: Certbot 原始目录 ${LETSENCRYPT_DIR} 及系统软件包 nginx/certbot 不会被删除)${NC}"
+
+        local ans_l4=""
+        prompt_read "${RED}是否继续第 4 级清理 (删除上述证书与验证目录，不可恢复) [留空停止并保留] [y/N]: ${NC}" ans_l4
+        if [[ ! "${ans_l4:-N}" =~ ^[Yy]$ ]]; then
+            log_ok "卸载结束：已保留证书与验证目录。"
+            return 0
+        fi
+
+        for p in "${l4_existing[@]}"; do
+            rm -rf "${p:?}"
+            printf '%s\n' "${YELLOW}[REMOVE]${NC} 已删除目录: ${p}"
+        done
+        log_ok "第 4 级清理完成。"
+    fi
+
+    echo ""
+    log_ok "全部所选层级的卸载清理已完成 (Certbot 原始目录 ${LETSENCRYPT_DIR} 与系统软件包已保留)。"
 }
 
 run_nginx_init() {

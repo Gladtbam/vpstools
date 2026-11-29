@@ -115,9 +115,18 @@ curl -fsSL https://raw.githubusercontent.com/Gladtbam/vpstools/main/install.sh |
 | `--ref <branch\|tag>` | 指定远程仓库分支或标签（默认 `main`） |
 | `--install-dir <dir>` | 指定 `nginx-site` 安装目录（默认 `/usr/local/bin`） |
 | `-y`, `--yes` | 自动确认覆盖 / 降级 / 重新运行提示 |
-| `--uninstall` | 卸载已安装的 `nginx-site` 命令（保留 Nginx 站点配置与 SSL 证书） |
+| `--uninstall` | 逐级交互卸载（第 1 级命令与缓存 → 第 2 级辅助与凭据 → 第 3 级配置与模板 → 第 4 级证书目录） |
 | `-v`, `--version` | 显示 `install.sh` 版本号 |
 | `-h`, `--help` | 显示帮助信息 |
+
+### 逐级卸载说明
+
+运行 `sudo ./install.sh --uninstall` 将按风险从低到高逐级列出本机存在的文件并询问确认（每级默认留空停止并保留后续内容；配合 `-y` 时仅安全执行第 1 级）：
+
+1. **第 1 级（默认执行）**：卸载 `/usr/local/bin/nginx-site` 及 `/tmp/.nginx-site-update-cache-*`。
+2. **第 2 级（可选）**：清理 `update-cf-ips.sh`、每周定时软链、Certbot 同步钩子以及 `.acme.env` / `.cloudflare.ini` 凭据（不影响线上运行站点）。
+3. **第 3 级（可选）**：清理带有 `# Managed by nginx-site.sh` 标记的托管站点配置（不触碰手写站点）以及全局 Nginx 基线配置与模板，并校验重载 Nginx。
+4. **第 4 级（可选）**：清理 `/etc/nginx/ssl`（同步证书、CF CA 与自定义 mTLS）及 `/var/www/_letsencrypt`（始终保留 `/etc/letsencrypt` 及系统软件 `nginx` / `certbot`）。
 
 ---
 
