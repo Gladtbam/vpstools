@@ -1,6 +1,38 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+readonly VERSION="1.0.0"
+
+usage() {
+    cat << EOF
+nginx-init.sh v${VERSION} - Nginx + Certbot 全局初始化与安全性能基线
+
+用法: $0 [选项]
+
+选项:
+  -v, --version    显示脚本版本号
+  -h, --help       显示此帮助信息
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -v|--version)
+            echo "nginx-init.sh v${VERSION}"
+            exit 0
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "[ERROR] 未知参数: $1"
+            usage
+            exit 1
+            ;;
+    esac
+done
+
 if [[ $EUID -ne 0 ]]; then
     echo "[ERROR] 请使用 root 权限运行此脚本"
     exit 1
@@ -58,7 +90,7 @@ ensure_file() {
 }
 
 echo "========================================================"
-echo "       Nginx + Certbot 全局初始化与安全性能基线"
+echo "  Nginx + Certbot 全局初始化与安全性能基线 (v${VERSION})"
 echo "========================================================"
 
 OLD_EMAIL=""

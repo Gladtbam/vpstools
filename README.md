@@ -1,1 +1,184 @@
-安装操作系统后配置 Nginx 的脚本
+# vpstools
+
+适用于 **Debian / Ubuntu** VPS 的 Nginx + Certbot + Cloudflare 自动化初始化与反代站点管理工具集。
+
+## 脚本清单
+
+| 脚本 | 作用 |
+| --- | --- |
+| `install.sh` | 一键安装 / 升级脚本：调用 `nginx-init.sh` 初始化或更新全局基线，并将 `nginx-site.sh` 安装 / 升级至 `/usr/local/bin/nginx-site` |
+| `nginx-init.sh` | Nginx + Certbot 全局环境初始化与安全、性能、限流基线配置 |
+| `nginx-site.sh` | 站点与 SSL 证书管理脚本（支持交互式菜单与 CLI 命令行操作） |
+
+所有脚本均支持通过 `-v` / `--version` 查看当前版本号，通过 `-h` / `--help` 查看帮助信息。
+
+---
+
+## 核心特性
+
+### 1. 一键安装与版本升级 (`install.sh`)
+- 支持远程一键执行（自动从 GitHub 拉取脚本）与本地仓库直接执行（优先使用同目录脚本）。
+- 自动检测已安装的 `nginx-site` 版本，清晰区分**全新安装 / 升级 / 重装 / 降级确认**。
+- 安装前自动使用 `bash -n` 进行语法校验，采用临时文件原子替换写入 `/usr/local/bin/nginx-site`（并创建 `/usr/local/bin/nginx-site.sh` 兼容软链）。
+- 支持 `--skip-init`（仅升级 `nginx-site`）、`--init-only`、`--remote`、`--ref`、`--uninstall` 等选项。
+
+### 2. 全局安全与性能基线 (`nginx-init.sh`)
+- **自动依赖检测**：按需安装 `nginx`、`certbot`、`curl`、`openssl` 及 `python3-certbot-dns-cloudflare`。
+- **现代 TLS 与后量子支持**：TLS 1.2 / 1.3，自动检测 OpenSSL 是否支持 `X25519MLKEM768` 混合后量子密钥交换，附带 HSTS 等安全响应头。
+- **防 IP 直接扫描**：可选开启默认站点拦截（80 端口 `return 444`，443 端口 `ssl_reject_handshake on`）。
+- **Cloudflare 回源集成**：自动下载 Origin Pull CA 证书用于 mTLS，生成 `update-cf-ips.sh` 与每周定时任务自动同步 Cloudflare IP 段并还原真实客户端 IP（`CF-Connecting-IP`）。
+- **两档全局限流池**：预置 `req_normal`（20r/s + 50 突发 + 60 并发）与 `req_strict`（5r/s + 15 突发 + 20 并发），超限返回 `429`。
+- **双模式反代模板**：预置标准 Web/API 缓冲模板（`modern-proxy.conf`）与流媒体/SSE 无缓冲长连接模板（`stream-proxy.conf`）。
+- **证书自动同步**：配置 Certbot deploy hook，证书续期后自动同步至 `/etc/nginx/ssl/<域名>/` 并重载 Nginx。
+
+### 3. 站点与证书全生命周期管理 (`nginx-site`)
+- 支持**交互式管理面板**与**非交互 CLI 命令**（`add` / `edit` / `enable` / `disable` / `remove` / `list` / `renew`）。
+- 支持 **Cloudflare DNS-01**（含泛域名）与 **HTTP-01 Webroot** 两种验证方式，并自动检测复用已有证书或父级泛域名证书。
+- 修改站点配置（`edit`）时自动备份，若 `nginx -t` 测试失败自动回滚。
+- 自动适配 Nginx >= 1.25.1 的 `http2 on;` 新语法。
+
+---
+
+## 环境要求
+
+- 操作系统：Debian / Ubuntu（依赖 `apt-get`、`dpkg`、`systemd`）
+- 权限：需要 `root` 或 `sudo` 权限运行
+
+---
+
+## 快速开始
+
+### 方式一：远程一键安装（推荐）
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Gladtbam/vpstools/main/install.sh | sudo bash
+```
+
+或使用进程替换方式：
+
+```bash
+sudo bash <(curl -fsSL https://raw.githubusercontent.com/Gladtbam/vpstools/main/install.sh)
+```
+
+执行后将依次完成：
+1. 调用 `nginx-init.sh` 引导配置 Let's Encrypt 邮箱、可选 Cloudflare API Token、防扫描策略与全局模板。
+2. 将 `nginx-site.sh` 安装到 `/usr/local/bin/nginx-site`（同时建立 `/usr/local/bin/nginx-site.sh` 软链）。
+
+### 方式二：克隆仓库本地安装
+
+```bash
+git clone https://github.com/Gladtbam/vpstools.git
+cd vpstools
+sudo ./install.sh
+```
+
+---
+
+## 升级与安装脚本选项
+
+### 升级到最新版本
+
+从远程拉取最新脚本，按提示更新全局模板并升级 `nginx-site`：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Gladtbam/vpstools/main/install.sh | sudo bash
+```
+
+仅升级 `nginx-site` 命令（跳过 `nginx-init.sh`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Gladtbam/vpstools/main/install.sh | sudo bash -s -- --skip-init
+```
+
+### `install.sh` 全部参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `--skip-init` | 跳过 `nginx-init.sh`，仅安装或升级 `nginx-site` |
+| `--init-only` | 仅调用 `nginx-init.sh`，不安装或升级 `nginx-site` |
+| `--remote` | 忽略本地同目录脚本，强制从远程仓库下载 |
+| `--ref <branch\|tag>` | 指定远程仓库分支或标签（默认 `main`） |
+| `--install-dir <dir>` | 指定 `nginx-site` 安装目录（默认 `/usr/local/bin`） |
+| `-y`, `--yes` | 自动确认覆盖 / 降级 / 重新运行提示 |
+| `--uninstall` | 卸载已安装的 `nginx-site` 命令（保留 Nginx 站点配置与 SSL 证书） |
+| `-v`, `--version` | 显示 `install.sh` 版本号 |
+| `-h`, `--help` | 显示帮助信息 |
+
+---
+
+## 使用 `nginx-site` 管理站点
+
+### 交互式管理面板
+
+直接运行（不带任何参数）：
+
+```bash
+sudo nginx-site
+```
+
+### 常用命令
+
+```bash
+# 查看版本号与帮助（无需 root）
+nginx-site --version
+nginx-site --help
+
+# 查看所有站点状态、代理模式、CF 防护、限流与证书路径
+sudo nginx-site list
+
+# 交互式新增站点
+sudo nginx-site add
+
+# 非交互新增站点（标准 Web 模式 + CF IP & mTLS 防护 + 宽松限流）
+sudo nginx-site add -d app.example.com -b http://127.0.0.1:8080 -m dns-cf -c 2 -p std -r 1
+
+# 非交互新增泛域名与流媒体/SSE 站点
+sudo nginx-site add -d example.com -s "*.example.com" -b http://127.0.0.1:3000 -m dns-cf -c 1 -p stream -r 0
+
+# 修改已有站点配置（不带参数进入交互式修改，或通过选项直接修改）
+sudo nginx-site edit app.example.com
+sudo nginx-site edit app.example.com -b http://127.0.0.1:9000 -p stream -r 2
+
+# 启用 / 禁用 / 删除站点（省略域名将弹出交互列表选择）
+sudo nginx-site enable  [主域名]
+sudo nginx-site disable [主域名]
+sudo nginx-site remove  [主域名]
+
+# 手动触发所有证书续期检测并同步至 /etc/nginx/ssl/
+sudo nginx-site renew
+```
+
+### `add` / `edit` 参数说明
+
+| 参数 | 说明 | 可选值 |
+| --- | --- | --- |
+| `-d` | 站点主域名 | 如 `example.com`、`sub.example.com` |
+| `-s` | 附加域名 / 泛域名（仅 `add`，多个用逗号分隔） | 如 `www.example.com,*.example.com` |
+| `-b` | 反向代理后端地址 | 如 `http://127.0.0.1:8080` |
+| `-m` | 证书验证方式（仅 `add`） | `dns-cf`（Cloudflare DNS-01）/ `http`（Webroot HTTP-01） |
+| `-c` | Cloudflare 回源防护等级 | `0`=关闭，`1`=仅 CF IP，`2`=CF IP + mTLS |
+| `-p` | 反向代理工作模式 | `std`=标准 Web 缓冲，`stream`=流媒体/SSE 无缓冲 |
+| `-r` | 单 IP 请求速率限制等级 | `0`=不限流，`1`=宽松（20r/s），`2`=严格（5r/s） |
+
+---
+
+## 生成文件与目录结构
+
+| 路径 | 说明 |
+| --- | --- |
+| `/usr/local/bin/nginx-site` | 已安装的站点管理命令（`/usr/local/bin/nginx-site.sh` 为兼容软链） |
+| `/usr/local/bin/update-cf-ips.sh` | Cloudflare IP 段同步脚本（由 `/etc/cron.weekly/update-cf-ips` 每周更新） |
+| `/etc/nginx/ssl/.acme.env` | ACME 邮箱与 Cloudflare Token 配置（权限 `600`） |
+| `/etc/nginx/ssl/.cloudflare.ini` | Certbot Cloudflare DNS 插件凭据文件（权限 `600`） |
+| `/etc/nginx/ssl/<域名>/` | 同步后的 `fullchain.pem` 与 `privkey.pem` |
+| `/etc/nginx/conf.d/00-global-proxy-ssl.conf` | 全局 WebSocket `map`、SSL 会话缓存、Gzip 与限流共享内存池 |
+| `/etc/nginx/conf.d/00-default-reject.conf` | 防 IP 直接扫描默认站点配置（可选开启） |
+| `/etc/nginx/conf.d/01-cloudflare-realip.conf` | Cloudflare 真实 IP 与 `$is_cloudflare_node` 映射 |
+| `/etc/nginx/snippets/*.conf` | SSL、反代、限流、Cloudflare mTLS 配置片段 |
+| `/etc/letsencrypt/renewal-hooks/deploy/00-sync-nginx-ssl.sh` | 证书续期自动同步与 Nginx 重载钩子 |
+
+---
+
+## License
+
+本项目采用 [GNU General Public License v3.0](LICENSE) 开源许可。

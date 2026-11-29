@@ -1,6 +1,55 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+readonly VERSION="1.0.0"
+
+SSL_BASE_DIR="/etc/nginx/ssl"
+ACME_ENV_FILE="${SSL_BASE_DIR}/.acme.env"
+CF_CRED_FILE="${SSL_BASE_DIR}/.cloudflare.ini"
+SITES_AVAIL="/etc/nginx/sites-available"
+SITES_ENAB="/etc/nginx/sites-enabled"
+
+usage() {
+    local exit_code="${1:-1}"
+    cat << EOF
+nginx-site.sh v${VERSION} - Nginx 站点与 SSL 证书管理工具
+
+用法: $0 [命令] [参数]
+  (不带任何参数直接运行 $0 将进入交互式管理菜单)
+
+管理命令:
+  add                         交互式或命令行生成新站点并自动签发/复用证书
+  edit    [主域名]            修改已有站点的后端地址、CF防护、缓冲模式或限流策略
+  enable  [主域名]            启用站点 (不传域名则弹出交互列表选择)
+  disable [主域名]            禁用站点 (不传域名则弹出交互列表选择)
+  remove  [主域名]            删除站点 (不传域名则弹出交互列表选择)
+  list                        列出当前所有站点状态、代理模式、防护、限流与证书路径
+  renew                       手动触发所有证书续期检测并同步至 ${SSL_BASE_DIR}
+  version, -v, --version      显示脚本版本号
+  help, -h, --help            显示此帮助信息
+
+add / edit 可选非交互参数:
+  $0 add  -d <主域名> [-s <附加域名>] [-b <后端地址>] [-m <dns-cf|http>] [-c <0|1|2>] [-p <std|stream>] [-r <0|1|2>]
+  $0 edit -d <主域名> [-b <新后端地址>] [-c <0|1|2>] [-p <std|stream>] [-r <0|1|2>]
+    -c 0|1|2      : CF 回源防护 (0=关闭, 1=仅CF IP, 2=CF IP + mTLS)
+    -p std|stream : 反代缓冲模式 (std=标准Web缓冲, stream=流媒体/SSE无缓冲)
+    -r 0|1|2      : 请求频率限制 (0=不限流, 1=宽松20r/s+50突发, 2=严格5r/s+15突发)
+EOF
+    exit "$exit_code"
+}
+
+if [[ $# -gt 0 ]]; then
+    case "$1" in
+        -v|--version|version)
+            echo "nginx-site.sh v${VERSION}"
+            exit 0
+            ;;
+        -h|--help|help)
+            usage 0
+            ;;
+    esac
+fi
+
 if [[ $EUID -ne 0 ]]; then
     echo "[ERROR] 请使用 root 权限运行此脚本"
     exit 1
@@ -13,12 +62,6 @@ for bin in nginx certbot; do
     fi
 done
 
-SSL_BASE_DIR="/etc/nginx/ssl"
-ACME_ENV_FILE="${SSL_BASE_DIR}/.acme.env"
-CF_CRED_FILE="${SSL_BASE_DIR}/.cloudflare.ini"
-SITES_AVAIL="/etc/nginx/sites-available"
-SITES_ENAB="/etc/nginx/sites-enabled"
-
 if [[ ! -d "$SSL_BASE_DIR" || ! -f "$ACME_ENV_FILE" ]]; then
     echo "[ERROR] 未检测到初始化配置 ${ACME_ENV_FILE}，请先运行 nginx-init.sh"
     exit 1
@@ -30,30 +73,6 @@ done
 
 # shellcheck source=/dev/null
 source "$ACME_ENV_FILE"
-
-usage() {
-    cat << EOF
-用法: $0 [命令] [参数]
-  (不带任何参数直接运行 $0 将进入交互式管理菜单)
-
-管理命令:
-  add                         交互式或命令行生成新站点并自动签发/复用证书
-  edit    [主域名]            修改已有站点的后端地址、CF防护、缓冲模式或限流策略
-  enable  [主域名]            启用站点 (不传域名则弹出交互列表选择)
-  disable [主域名]            禁用站点 (不传域名则弹出交互列表选择)
-  remove  [主域名]            删除站点 (不传域名则弹出交互列表选择)
-  list                        列出当前所有站点状态、代理模式、防护、限流与证书路径
-  renew                       手动触发所有证书续期检测并同步至 ${SSL_BASE_DIR}
-
-add / edit 可选非交互参数:
-  $0 add  -d <主域名> [-s <附加域名>] [-b <后端地址>] [-m <dns-cf|http>] [-c <0|1|2>] [-p <std|stream>] [-r <0|1|2>]
-  $0 edit -d <主域名> [-b <新后端地址>] [-c <0|1|2>] [-p <std|stream>] [-r <0|1|2>]
-    -c 0|1|2      : CF 回源防护 (0=关闭, 1=仅CF IP, 2=CF IP + mTLS)
-    -p std|stream : 反代缓冲模式 (std=标准Web缓冲, stream=流媒体/SSE无缓冲)
-    -r 0|1|2      : 请求频率限制 (0=不限流, 1=宽松20r/s+50突发, 2=严格5r/s+15突发)
-EOF
-    exit 1
-}
 
 select_site_interactive() {
     local filter="${1:-all}"
@@ -222,7 +241,7 @@ render_vhost_conf() {
     [[ "$backend" =~ ^https:// ]] && backend_proto="https"
 
     cat << EOF > "$vhost_avail"
-# Managed by nginx-site.sh | Backend: ${backend} | CF-Mode: ${cf_only} | Profile: ${proxy_profile} | RateLimit: ${rate_limit}
+# Managed by nginx-site.sh v${VERSION} | Backend: ${backend} | CF-Mode: ${cf_only} | Profile: ${proxy_profile} | RateLimit: ${rate_limit}
 server {
     listen 80;
     listen [::]:80;
@@ -736,7 +755,7 @@ interactive_menu() {
     while true; do
         echo ""
         echo "========================================================"
-        echo "           Nginx 站点与 SSL 证书交互式管理面板"
+        echo "      Nginx 站点与 SSL 证书交互式管理面板 (v${VERSION})"
         echo "========================================================"
         echo "  [1] 查看所有站点状态列表 (list)"
         echo "  [2] 新增站点并配置/签发证书 (add)"
