@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.3.0"
+readonly VERSION="1.3.1"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -258,7 +258,7 @@ select_site_interactive() {
     printf '%s\n' "${DIM}----------------------------------------------------------------------------------------${NC}"
 
     while true; do
-        read -rp "请输入编号 [0-$((i-1))]: " idx
+        read -rp "请输入编号 [0-$((i-1))，留空取消]: " idx
         idx="${idx:-0}"
         if [[ "$idx" == "0" ]]; then
             log_info "已取消操作。"
@@ -469,7 +469,7 @@ cmd_add() {
     local vhost_enab="${SITES_ENAB}/${domain}.conf"
 
     if [[ -f "$vhost_avail" ]]; then
-        read -rp "${YELLOW}[WARN]${NC} 站点配置文件 ${vhost_avail} 已存在，是否覆盖? (若仅需调整参数建议使用 edit) [y/N]: " overwrite_vhost
+        read -rp "${YELLOW}[WARN]${NC} 站点配置文件 ${vhost_avail} 已存在，是否覆盖 (若仅需调整参数建议使用 edit) [留空默认取消] [y/N]: " overwrite_vhost
         if [[ ! "${overwrite_vhost:-N}" =~ ^[Yy]$ ]]; then
             log_info "已取消操作。"
             return 0
@@ -481,7 +481,7 @@ cmd_add() {
     fi
 
     if [[ -z "$backend" ]]; then
-        read -rp "3. 反向代理后端地址 [http://127.0.0.1:8080]: " backend
+        read -rp "3. 反向代理后端地址 [留空默认 http://127.0.0.1:8080]: " backend
         backend="${backend:-http://127.0.0.1:8080}"
     fi
     if [[ ! "$backend" =~ ^https?:// ]]; then
@@ -493,12 +493,12 @@ cmd_add() {
     local parent_domain="${domain#*.}"
 
     if [[ -f "${SSL_BASE_DIR}/${domain}/fullchain.pem" && -f "${SSL_BASE_DIR}/${domain}/privkey.pem" ]]; then
-        read -rp "4. ${GREEN}[检测]${NC} 发现已存在 ${SSL_BASE_DIR}/${domain}/ 证书，是否直接复用? [Y/n]: " reuse_self
+        read -rp "4. ${GREEN}[检测]${NC} 发现已存在 ${SSL_BASE_DIR}/${domain}/ 证书，是否直接复用 [留空默认复用] [Y/n]: " reuse_self
         if [[ "${reuse_self:-Y}" =~ ^[Yy]$ ]]; then
             need_issue="N"
         fi
     elif [[ "$parent_domain" != "$domain" && -f "${SSL_BASE_DIR}/${parent_domain}/fullchain.pem" ]]; then
-        read -rp "4. ${GREEN}[检测]${NC} 发现父域名证书 ${SSL_BASE_DIR}/${parent_domain}/，是否直接复用该泛域名证书? [Y/n]: " reuse_parent
+        read -rp "4. ${GREEN}[检测]${NC} 发现父域名证书 ${SSL_BASE_DIR}/${parent_domain}/，是否直接复用该泛域名证书 [留空默认复用] [Y/n]: " reuse_parent
         if [[ "${reuse_parent:-Y}" =~ ^[Yy]$ ]]; then
             cert_dir_name="$parent_domain"
             need_issue="N"
@@ -511,7 +511,7 @@ cmd_add() {
         printf '%s\n' "   ${CYAN}[2]${NC} http   : 使用 Webroot HTTP-01 验证 (需域名已解析到本机且开放80端口)"
         local def_m="1"
         [[ -z "${CF_API_TOKEN:-}" ]] && def_m="2"
-        read -rp "   请选择 [1-2, 默认 ${def_m}]: " m_choice
+        read -rp "   请选择 [1-2，留空默认 ${def_m}]: " m_choice
         m_choice="${m_choice:-$def_m}"
         [[ "$m_choice" == "1" ]] && mode="dns-cf" || mode="http"
     fi
@@ -521,7 +521,7 @@ cmd_add() {
         printf '%s\n' "   ${CYAN}[0]${NC} 不限制，允许任何客户端直连 (默认)"
         printf '%s\n' "   ${CYAN}[1]${NC} 仅允许 Cloudflare 节点 IP 回源访问"
         printf '%s\n' "   ${CYAN}[2]${NC} 仅允许 Cloudflare 节点 IP 回源 + 开启 mTLS (Authenticated Origin Pulls)"
-        read -rp "   请选择 [0-2, 默认 0]: " cf_only
+        read -rp "   请选择 [0-2，留空默认 0]: " cf_only
         cf_only="${cf_only:-0}"
     fi
 
@@ -529,7 +529,7 @@ cmd_add() {
         printf '%s\n' "${BOLD}6. 请选择反向代理工作模式:${NC}"
         printf '%s\n' "   ${CYAN}[1]${NC} std    : 标准 Web / API 模式 (开启缓冲池、100M 请求体限制，默认)"
         printf '%s\n' "   ${CYAN}[2]${NC} stream : 流媒体 / SSE 无缓冲模式 (适合音视频/大文件/AI流，关闭缓冲与体积限制)"
-        read -rp "   请选择 [1-2, 默认 1]: " p_choice
+        read -rp "   请选择 [1-2，留空默认 1]: " p_choice
         p_choice="${p_choice:-1}"
         [[ "$p_choice" == "2" ]] && proxy_profile="stream" || proxy_profile="std"
     fi
@@ -539,7 +539,7 @@ cmd_add() {
         printf '%s\n' "   ${CYAN}[0]${NC} 不限制 (默认)"
         printf '%s\n' "   ${CYAN}[1]${NC} 宽松防刷 (normal: 平均 20r/s, 允许突发 50, 最大 60 并发连接)"
         printf '%s\n' "   ${CYAN}[2]${NC} 严格保护 (strict: 平均 5r/s,  允许突发 15, 最大 20 并发连接)"
-        read -rp "   请选择 [0-2, 默认 0]: " rate_limit
+        read -rp "   请选择 [0-2，留空默认 0]: " rate_limit
         rate_limit="${rate_limit:-0}"
     fi
 
@@ -708,7 +708,7 @@ cmd_edit() {
         printf '%s\n' "${DIM}(提示: 直接按回车键将保持对应项的当前值不变)${NC}"
         printf '%s\n' "${DIM}--------------------------------------------------------${NC}"
 
-        read -rp "1. 反向代理后端地址 [当前: ${cur_backend}]: " input_backend
+        read -rp "1. 反向代理后端地址 [当前: ${cur_backend}，留空保持不变]: " input_backend
         new_backend="${input_backend:-$cur_backend}"
 
         echo ""
@@ -716,14 +716,14 @@ cmd_edit() {
         printf '%s\n' "   ${CYAN}[0]${NC} 不限制，允许任何客户端直连"
         printf '%s\n' "   ${CYAN}[1]${NC} 仅允许 Cloudflare 节点 IP 回源访问"
         printf '%s\n' "   ${CYAN}[2]${NC} 仅允许 Cloudflare 节点 IP 回源 + 开启 mTLS (Authenticated Origin Pulls)"
-        read -rp "   请选择 [0-2, 默认保持 ${cur_cf_mode}]: " input_cf
+        read -rp "   请选择 [0-2，留空保持 ${cur_cf_mode}]: " input_cf
         new_cf_only="${input_cf:-$cur_cf_mode}"
 
         echo ""
         printf '%s\n' "${BOLD}3. 反向代理工作模式 (当前: ${cur_profile}):${NC}"
         printf '%s\n' "   ${CYAN}[1]${NC} std    : 标准 Web / API 缓冲模式 (8k 缓冲池 + 100M 请求体限制)"
         printf '%s\n' "   ${CYAN}[2]${NC} stream : 流媒体 / SSE 无缓冲模式 (关闭缓冲与体积限制 + 3600s 长连接)"
-        read -rp "   请选择 [1-2 或 std/stream, 默认保持 ${cur_profile}]: " input_prof
+        read -rp "   请选择 [1-2 或 std/stream，留空保持 ${cur_profile}]: " input_prof
         if [[ -z "$input_prof" ]]; then
             new_profile="$cur_profile"
         elif [[ "$input_prof" == "1" || "$input_prof" == "std" ]]; then
@@ -740,7 +740,7 @@ cmd_edit() {
         printf '%s\n' "   ${CYAN}[0]${NC} 不限制"
         printf '%s\n' "   ${CYAN}[1]${NC} 宽松防刷 (normal: 平均 20r/s, 允许突发 50, 最大 60 并发连接)"
         printf '%s\n' "   ${CYAN}[2]${NC} 严格保护 (strict: 平均 5r/s,  允许突发 15, 最大 20 并发连接)"
-        read -rp "   请选择 [0-2, 默认保持 ${cur_ratelimit}]: " input_rl
+        read -rp "   请选择 [0-2，留空保持 ${cur_ratelimit}]: " input_rl
         new_ratelimit="${input_rl:-$cur_ratelimit}"
     else
         new_backend="${new_backend:-$cur_backend}"
@@ -817,7 +817,7 @@ cmd_remove() {
         select_site_interactive "all" "请选择要【删除】的站点" || return 0
         domain="$SELECTED_DOMAIN"
     fi
-    read -rp "${YELLOW}确认要删除站点 [${domain}] 的 Nginx 配置吗? [y/N]: ${NC}" confirm_del
+    read -rp "${YELLOW}确认要删除站点 [${domain}] 的 Nginx 配置吗 [留空默认取消] [y/N]: ${NC}" confirm_del
     [[ ! "${confirm_del:-N}" =~ ^[Yy]$ ]] && { log_info "已取消删除。"; return 0; }
 
     local vhost_avail="${SITES_AVAIL}/${domain}.conf"
@@ -830,7 +830,7 @@ cmd_remove() {
     fi
 
     if [[ -d "${SSL_BASE_DIR}/${domain}" || -d "/etc/letsencrypt/live/${domain}" ]]; then
-        read -rp "${YELLOW}是否同时删除该域名专属的 SSL 证书及 ${SSL_BASE_DIR}/${domain} 目录? [y/N]: ${NC}" del_cert
+        read -rp "${YELLOW}是否同时删除该域名专属的 SSL 证书及 ${SSL_BASE_DIR}/${domain} 目录 [留空默认保留] [y/N]: ${NC}" del_cert
         if [[ "${del_cert:-N}" =~ ^[Yy]$ ]]; then
             [[ -d "/etc/letsencrypt/live/${domain}" ]] && certbot delete --cert-name "$domain" --non-interactive || true
             [[ -d "${SSL_BASE_DIR}/${domain}" ]] && rm -rf "${SSL_BASE_DIR:?}/${domain}"
@@ -985,7 +985,7 @@ cmd_update() {
         eq)
             log_ok "当前已是最新版本 (v${VERSION})。"
             local force_reinstall=""
-            read -rp "是否仍要重新运行安装脚本以覆盖或检查全局配置? [y/N]: " force_reinstall
+            read -rp "是否仍要重新运行安装脚本以覆盖或检查全局配置 [留空默认取消] [y/N]: " force_reinstall
             if [[ ! "${force_reinstall:-N}" =~ ^[Yy]$ ]]; then
                 return 0
             fi
@@ -993,7 +993,7 @@ cmd_update() {
         gt)
             log_warn "当前版本 (v${VERSION}) 高于远程版本 (v${remote_ver})。"
             local confirm_down=""
-            read -rp "是否仍要拉取远程安装脚本? [y/N]: " confirm_down
+            read -rp "是否仍要拉取远程安装脚本 [留空默认取消] [y/N]: " confirm_down
             if [[ ! "${confirm_down:-N}" =~ ^[Yy]$ ]]; then
                 return 0
             fi
@@ -1005,7 +1005,7 @@ cmd_update() {
     printf '%s\n' "  ${CYAN}[2]${NC} 完整升级 ${DIM}(调用 nginx-init.sh 检查全局模板 + 升级 nginx-site)${NC}"
     printf '%s\n' "  ${DIM}[0] 取消${NC}"
     local upd_choice=""
-    read -rp "请选择 [0-2, 默认 1]: " upd_choice
+    read -rp "请选择 [0-2，留空默认 1]: " upd_choice
     upd_choice="${upd_choice:-1}"
 
     local install_args=("--remote")

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.2.0"
+readonly VERSION="1.2.1"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -408,7 +408,7 @@ install_or_upgrade_nginx_site() {
                     log_warn "当前已安装版本 (v${installed_ver}) 高于目标版本 (v${target_ver})"
                     if [[ $AUTO_YES -eq 0 ]]; then
                         local confirm_downgrade=""
-                        prompt_read "是否仍要降级覆盖安装? [y/N]: " confirm_downgrade
+                        prompt_read "是否仍要降级覆盖安装 [留空默认取消] [y/N]: " confirm_downgrade
                         if [[ ! "${confirm_downgrade:-N}" =~ ^[Yy]$ ]]; then
                             log_skip "已取消降级安装。"
                             return 0
@@ -450,7 +450,7 @@ if [[ $SKIP_INIT -eq 0 ]]; then
             run_nginx_init
         else
             run_init_ans=""
-            prompt_read "是否重新运行 nginx-init.sh 检查/更新全局配置与模板? [Y/n]: " run_init_ans
+            prompt_read "是否重新运行 nginx-init.sh 检查/更新全局配置与模板 [留空默认运行] [Y/n]: " run_init_ans
             if [[ "${run_init_ans:-Y}" =~ ^[Yy]$ ]]; then
                 run_nginx_init
             else
