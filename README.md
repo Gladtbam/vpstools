@@ -76,7 +76,21 @@ sudo ./install.sh
 
 ## 升级与安装脚本选项
 
-### 升级到最新版本
+### 检查更新与升级
+
+检测远程是否有新版本（无需 root）：
+
+```bash
+nginx-site check-update
+# 或使用安装脚本检测全部脚本版本状态
+./install.sh --check
+```
+
+使用 `nginx-site` 内置命令交互式升级（或在交互面板中选择 `[9]`）：
+
+```bash
+sudo nginx-site update
+```
 
 从远程拉取最新脚本，按提示更新全局模板并升级 `nginx-site`：
 
@@ -94,6 +108,7 @@ curl -fsSL https://raw.githubusercontent.com/Gladtbam/vpstools/main/install.sh |
 
 | 参数 | 说明 |
 | --- | --- |
+| `--check`, `--check-update` | 检测远程是否有新版本（只读，无需 root） |
 | `--skip-init` | 跳过 `nginx-init.sh`，仅安装或升级 `nginx-site` |
 | `--init-only` | 仅调用 `nginx-init.sh`，不安装或升级 `nginx-site` |
 | `--remote` | 忽略本地同目录脚本，强制从远程仓库下载 |
@@ -119,9 +134,13 @@ sudo nginx-site
 ### 常用命令
 
 ```bash
-# 查看版本号与帮助（无需 root）
+# 查看版本号、帮助与更新检测（无需 root）
 nginx-site --version
 nginx-site --help
+nginx-site check-update
+
+# 交互式检查并升级脚本
+sudo nginx-site update
 
 # 查看所有站点状态、代理模式、CF 防护、限流、证书有效期与路径
 sudo nginx-site list

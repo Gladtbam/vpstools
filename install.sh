@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.1.1"
+readonly VERSION="1.2.0"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -36,6 +36,7 @@ INIT_ONLY=0
 FORCE_REMOTE=0
 AUTO_YES=0
 DO_UNINSTALL=0
+DO_CHECK_UPDATE=0
 
 TMP_DIR=""
 cleanup() {
@@ -52,6 +53,7 @@ install.sh v${VERSION} - vpstools (nginx-init + nginx-site) 安装与升级脚�
 用法: $0 [选项]
 
 选项:
+  --check, --check-update 检测远程是否有新版本 (只读，无需 root)
   --skip-init            跳过 nginx-init.sh，仅安装或升级 nginx-site
   --init-only            仅调用 nginx-init.sh，不安装或升级 nginx-site
   --remote               忽略本地同目录脚本，强制从远程仓库下载
@@ -72,6 +74,10 @@ EOF
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --check|--check-update)
+            DO_CHECK_UPDATE=1
+            shift
+            ;;
         --skip-init)
             SKIP_INIT=1
             shift
@@ -134,11 +140,6 @@ if [[ -z "$RAW_BASE_URL" ]]; then
     RAW_BASE_URL="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_REF}"
 fi
 
-if [[ $EUID -ne 0 ]]; then
-    log_error "请使用 root 权限运行此安装脚本"
-    exit 1
-fi
-
 SCRIPT_DIR=""
 SCRIPT_FROM_STDIN=0
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "bash" ]]; then
@@ -146,20 +147,6 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "bash" ]]; then
 elif [[ -f "${BASH_SOURCE[0]}" ]]; then
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
-
-prompt_read() {
-    local prompt="$1"
-    local var_name="$2"
-    local input=""
-    if [[ $SCRIPT_FROM_STDIN -eq 1 && ! -t 0 ]]; then
-        if [[ -r /dev/tty ]]; then
-            read -rp "$prompt" input </dev/tty || true
-        fi
-    else
-        read -rp "$prompt" input || true
-    fi
-    printf -v "$var_name" '%s' "$input"
-}
 
 extract_version() {
     local file="$1"
@@ -183,6 +170,127 @@ compare_versions() {
     else
         echo "lt"
     fi
+}
+
+fetch_remote_version() {
+    local script_name="$1"
+    local content=""
+    content=$(curl -fsSL --connect-timeout 5 --max-time 10 "${RAW_BASE_URL}/${script_name}" 2>/dev/null) || return 1
+    sed -nE 's/^[[:space:]]*(readonly[[:space:]]+)?VERSION="([^"]+)"/\2/p' <<< "$content" | head -n1
+}
+
+do_check_update() {
+    if ! command -v curl >/dev/null 2>&1; then
+        log_error "未检测到 curl，无法检查远程更新"
+        exit 1
+    fi
+
+    printf '%s\n' "${CYAN}========================================================${NC}"
+    printf '%s\n' "${BOLD}${CYAN}           vpstools 远程更新检测 (v${VERSION})${NC}"
+    printf '%s\n' "${CYAN}========================================================${NC}"
+    log_info "远程源: ${RAW_BASE_URL}"
+
+    local has_update=0
+    local fetch_failed=0
+
+    check_one() {
+        local label="$1"
+        local remote_name="$2"
+        local local_ver="$3"
+        local remote_ver=""
+        remote_ver=$(fetch_remote_version "$remote_name" || true)
+
+        if [[ -z "$remote_ver" ]]; then
+            printf "  %-16s %-12s -> %s%-12s%s %s(%s)%s\n" \
+                "$label" "${local_ver:-N/A}" "$RED" "获取失败" "$NC" "$RED" "请检查网络" "$NC"
+            fetch_failed=1
+            return 0
+        fi
+
+        if [[ -z "$local_ver" ]]; then
+            printf "  %-16s %s%-12s%s -> %s%-12s%s %s(可安装)%s\n" \
+                "$label" "$DIM" "-" "$NC" "$CYAN" "v${remote_ver}" "$NC" "$YELLOW" "$NC"
+            return 0
+        fi
+
+        if [[ "$local_ver" == "unknown" ]]; then
+            printf "  %-16s %s%-12s%s -> %s%-12s%s %s(可升级)%s\n" \
+                "$label" "$YELLOW" "unknown" "$NC" "$GREEN" "v${remote_ver}" "$NC" "$GREEN" "$NC"
+            has_update=1
+            return 0
+        fi
+
+        local cmp
+        cmp=$(compare_versions "$local_ver" "$remote_ver")
+        case "$cmp" in
+            lt)
+                printf "  %-16s %s%-12s%s -> %s%-12s%s %s(有新版本)%s\n" \
+                    "$label" "$YELLOW" "v${local_ver}" "$NC" "$GREEN" "v${remote_ver}" "$NC" "$GREEN" "$NC"
+                has_update=1
+                ;;
+            eq)
+                printf "  %-16s %-12s -> %-12s %s(已是最新)%s\n" \
+                    "$label" "v${local_ver}" "v${remote_ver}" "$GREEN" "$NC"
+                ;;
+            gt)
+                printf "  %-16s %s%-12s%s -> %-12s %s(高于远程)%s\n" \
+                    "$label" "$CYAN" "v${local_ver}" "$NC" "v${remote_ver}" "$BLUE" "$NC"
+                ;;
+        esac
+    }
+
+    local installed_site_ver=""
+    if [[ -f "${INSTALL_DIR}/nginx-site" ]]; then
+        installed_site_ver=$(extract_version "${INSTALL_DIR}/nginx-site")
+        installed_site_ver="${installed_site_ver:-unknown}"
+    fi
+
+    local local_init_ver=""
+    if [[ -n "$SCRIPT_DIR" && -f "${SCRIPT_DIR}/nginx-init.sh" ]]; then
+        local_init_ver=$(extract_version "${SCRIPT_DIR}/nginx-init.sh")
+        local_init_ver="${local_init_ver:-unknown}"
+    fi
+
+    echo ""
+    check_one "install.sh"    "install.sh"    "$VERSION"
+    check_one "nginx-site"    "nginx-site.sh" "$installed_site_ver"
+    check_one "nginx-init.sh" "nginx-init.sh" "$local_init_ver"
+    echo ""
+
+    if [[ $fetch_failed -eq 1 ]]; then
+        log_warn "部分脚本版本获取失败，请检查网络连接。"
+        return 1
+    elif [[ $has_update -eq 1 ]]; then
+        log_info "运行以下命令升级至最新版本："
+        printf '%s\n' "  ${CYAN}curl -fsSL ${RAW_BASE_URL}/install.sh | sudo bash${NC}"
+        printf '%s\n' "  ${DIM}# 或仅升级 nginx-site: curl -fsSL ${RAW_BASE_URL}/install.sh | sudo bash -s -- --skip-init${NC}"
+    else
+        log_ok "已检测组件均为最新版本。"
+    fi
+}
+
+if [[ $DO_CHECK_UPDATE -eq 1 ]]; then
+    do_check_update
+    exit $?
+fi
+
+if [[ $EUID -ne 0 ]]; then
+    log_error "请使用 root 权限运行此安装脚本"
+    exit 1
+fi
+
+prompt_read() {
+    local prompt="$1"
+    local var_name="$2"
+    local input=""
+    if [[ $SCRIPT_FROM_STDIN -eq 1 && ! -t 0 ]]; then
+        if [[ -r /dev/tty ]]; then
+            read -rp "$prompt" input </dev/tty || true
+        fi
+    else
+        read -rp "$prompt" input || true
+    fi
+    printf -v "$var_name" '%s' "$input"
 }
 
 ensure_tmp_dir() {

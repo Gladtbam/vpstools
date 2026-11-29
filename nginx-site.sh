@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.2.1"
+readonly VERSION="1.3.0"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -23,11 +23,113 @@ log_error() { printf '%s\n' "${RED}[ERROR]${NC} $*" >&2; }
 log_step()  { printf '%s\n' "${BOLD}${CYAN}$*${NC}"; }
 log_clean() { printf '%s\n' "${YELLOW}[CLEAN]${NC} $*"; }
 
+REPO_OWNER="${VPSTOOLS_REPO_OWNER:-Gladtbam}"
+REPO_NAME="${VPSTOOLS_REPO_NAME:-vpstools}"
+REPO_REF="${VPSTOOLS_REPO_REF:-main}"
+RAW_BASE_URL="${VPSTOOLS_RAW_BASE_URL:-https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${REPO_REF}}"
+UPDATE_CACHE_FILE="/tmp/.nginx-site-update-cache-${EUID}"
+UPDATE_CACHE_TTL=86400
+AVAILABLE_UPDATE_VER=""
+
 SSL_BASE_DIR="/etc/nginx/ssl"
 ACME_ENV_FILE="${SSL_BASE_DIR}/.acme.env"
 CF_CRED_FILE="${SSL_BASE_DIR}/.cloudflare.ini"
 SITES_AVAIL="/etc/nginx/sites-available"
 SITES_ENAB="/etc/nginx/sites-enabled"
+
+compare_versions() {
+    local v1="$1"
+    local v2="$2"
+    if [[ "$v1" == "$v2" ]]; then
+        echo "eq"
+        return 0
+    fi
+    local highest
+    highest=$(printf '%s\n%s\n' "$v1" "$v2" | sort -V | tail -n1)
+    if [[ "$highest" == "$v1" ]]; then
+        echo "gt"
+    else
+        echo "lt"
+    fi
+}
+
+fetch_remote_version() {
+    local script_name="${1:-nginx-site.sh}"
+    local connect_timeout="${2:-4}"
+    local max_time="${3:-8}"
+    command -v curl >/dev/null 2>&1 || return 1
+    local content=""
+    content=$(curl -fsSL --connect-timeout "$connect_timeout" --max-time "$max_time" "${RAW_BASE_URL}/${script_name}" 2>/dev/null) || return 1
+    sed -nE 's/^[[:space:]]*(readonly[[:space:]]+)?VERSION="([^"]+)"/\2/p' <<< "$content" | head -n1
+}
+
+write_update_cache() {
+    local ver="$1"
+    local now_ts
+    now_ts=$(date +%s)
+    printf '%s %s\n' "$now_ts" "$ver" > "$UPDATE_CACHE_FILE" 2>/dev/null || true
+}
+
+check_update_cached_hint() {
+    AVAILABLE_UPDATE_VER=""
+    [[ "${VPSTOOLS_NO_UPDATE_CHECK:-0}" == "1" ]] && return 0
+
+    local now_ts cached_ts="" cached_ver="" remote_ver=""
+    now_ts=$(date +%s)
+
+    if [[ -f "$UPDATE_CACHE_FILE" ]]; then
+        read -r cached_ts cached_ver < "$UPDATE_CACHE_FILE" 2>/dev/null || true
+        if [[ "$cached_ts" =~ ^[0-9]+$ && -n "$cached_ver" ]] && (( now_ts - cached_ts < UPDATE_CACHE_TTL )); then
+            remote_ver="$cached_ver"
+        fi
+    fi
+
+    if [[ -z "$remote_ver" ]]; then
+        remote_ver=$(fetch_remote_version "nginx-site.sh" 2 4 || true)
+        if [[ -n "$remote_ver" ]]; then
+            write_update_cache "$remote_ver"
+        fi
+    fi
+
+    if [[ -n "$remote_ver" && "$(compare_versions "$VERSION" "$remote_ver")" == "lt" ]]; then
+        AVAILABLE_UPDATE_VER="$remote_ver"
+    fi
+}
+
+cmd_check_update() {
+    if ! command -v curl >/dev/null 2>&1; then
+        log_error "未检测到 curl，无法检查更新"
+        return 1
+    fi
+
+    log_info "正在检查远程仓库最新版本 (${RAW_BASE_URL}) ..."
+    local remote_ver
+    remote_ver=$(fetch_remote_version "nginx-site.sh" 5 10 || true)
+    if [[ -z "$remote_ver" ]]; then
+        log_error "获取远程版本信息失败，请检查网络连接或仓库地址"
+        return 1
+    fi
+
+    write_update_cache "$remote_ver"
+    local cmp
+    cmp=$(compare_versions "$VERSION" "$remote_ver")
+    case "$cmp" in
+        lt)
+            AVAILABLE_UPDATE_VER="$remote_ver"
+            printf '%s\n' "${GREEN}[UPDATE]${NC} 发现新版本: ${YELLOW}v${VERSION}${NC} -> ${GREEN}${BOLD}v${remote_ver}${NC}"
+            printf '%s\n' "  快速升级 : ${CYAN}sudo nginx-site update${NC}"
+            printf '%s\n' "  一键命令 : ${CYAN}curl -fsSL ${RAW_BASE_URL}/install.sh | sudo bash -s -- --skip-init${NC}"
+            ;;
+        eq)
+            AVAILABLE_UPDATE_VER=""
+            log_ok "当前已是最新版本 (v${VERSION})。"
+            ;;
+        gt)
+            AVAILABLE_UPDATE_VER=""
+            log_info "当前版本 (v${VERSION}) 高于远程版本 (v${remote_ver})。"
+            ;;
+    esac
+}
 
 usage() {
     local exit_code="${1:-1}"
@@ -45,6 +147,8 @@ nginx-site.sh v${VERSION} - Nginx 站点与 SSL 证书管理工具
   remove  [主域名]            删除站点 (不传域名则弹出交互列表选择)
   list                        列出当前所有站点状态、代理模式、防护、限流、证书有效期与路径
   renew                       手动触发所有证书续期检测并同步至 ${SSL_BASE_DIR}
+  check-update                检测远程是否有新版本 (无需 root)
+  update                      检测并交互式升级脚本至最新版本
   version, -v, --version      显示脚本版本号
   help, -h, --help            显示此帮助信息
 
@@ -66,6 +170,10 @@ if [[ $# -gt 0 ]]; then
             ;;
         -h|--help|help)
             usage 0
+            ;;
+        check-update)
+            cmd_check_update
+            exit $?
             ;;
     esac
 fi
@@ -853,11 +961,95 @@ cmd_renew() {
     log_ok "证书续期检测与同步完成。"
 }
 
+cmd_update() {
+    if ! command -v curl >/dev/null 2>&1; then
+        log_error "未检测到 curl，无法检查或执行更新"
+        return 1
+    fi
+
+    log_info "正在检查远程仓库最新版本 (${RAW_BASE_URL}) ..."
+    local remote_ver
+    remote_ver=$(fetch_remote_version "nginx-site.sh" 5 10 || true)
+    if [[ -z "$remote_ver" ]]; then
+        log_error "获取远程版本信息失败，请检查网络连接或仓库地址"
+        return 1
+    fi
+
+    write_update_cache "$remote_ver"
+    local cmp
+    cmp=$(compare_versions "$VERSION" "$remote_ver")
+    case "$cmp" in
+        lt)
+            printf '%s\n' "${GREEN}[UPDATE]${NC} 发现新版本: ${YELLOW}v${VERSION}${NC} -> ${GREEN}${BOLD}v${remote_ver}${NC}"
+            ;;
+        eq)
+            log_ok "当前已是最新版本 (v${VERSION})。"
+            local force_reinstall=""
+            read -rp "是否仍要重新运行安装脚本以覆盖或检查全局配置? [y/N]: " force_reinstall
+            if [[ ! "${force_reinstall:-N}" =~ ^[Yy]$ ]]; then
+                return 0
+            fi
+            ;;
+        gt)
+            log_warn "当前版本 (v${VERSION}) 高于远程版本 (v${remote_ver})。"
+            local confirm_down=""
+            read -rp "是否仍要拉取远程安装脚本? [y/N]: " confirm_down
+            if [[ ! "${confirm_down:-N}" =~ ^[Yy]$ ]]; then
+                return 0
+            fi
+            ;;
+    esac
+
+    printf '%s\n' "${BOLD}请选择升级方式:${NC}"
+    printf '%s\n' "  ${CYAN}[1]${NC} 仅升级 nginx-site ${DIM}(--skip-init，快速)${NC}"
+    printf '%s\n' "  ${CYAN}[2]${NC} 完整升级 ${DIM}(调用 nginx-init.sh 检查全局模板 + 升级 nginx-site)${NC}"
+    printf '%s\n' "  ${DIM}[0] 取消${NC}"
+    local upd_choice=""
+    read -rp "请选择 [0-2, 默认 1]: " upd_choice
+    upd_choice="${upd_choice:-1}"
+
+    local install_args=("--remote")
+    case "$upd_choice" in
+        1) install_args+=("--skip-init") ;;
+        2) ;;
+        0) log_info "已取消升级。"; return 0 ;;
+        *) log_warn "无效选项，已取消升级。"; return 1 ;;
+    esac
+
+    local tmp_install
+    tmp_install=$(mktemp)
+    if ! curl -fsSL --connect-timeout 5 --max-time 20 "${RAW_BASE_URL}/install.sh" -o "$tmp_install"; then
+        rm -f "$tmp_install"
+        log_error "下载安装脚本失败: ${RAW_BASE_URL}/install.sh"
+        return 1
+    fi
+
+    if [[ ! -s "$tmp_install" ]] || ! bash -n "$tmp_install"; then
+        rm -f "$tmp_install"
+        log_error "安装脚本校验失败"
+        return 1
+    fi
+
+    local rc=0
+    bash "$tmp_install" "${install_args[@]}" || rc=$?
+    rm -f "$tmp_install"
+
+    if [[ $rc -eq 0 ]]; then
+        AVAILABLE_UPDATE_VER=""
+        log_ok "升级完成，重新运行 nginx-site 将使用最新版本。"
+    fi
+    return "$rc"
+}
+
 interactive_menu() {
+    check_update_cached_hint
     while true; do
         echo ""
         printf '%s\n' "${CYAN}========================================================${NC}"
         printf '%s\n' "${BOLD}${CYAN}      Nginx 站点与 SSL 证书交互式管理面板 (v${VERSION})${NC}"
+        if [[ -n "$AVAILABLE_UPDATE_VER" ]]; then
+            printf '%s\n' "${YELLOW}      [发现新版本 v${AVAILABLE_UPDATE_VER}，选择 [9] 即可升级]${NC}"
+        fi
         printf '%s\n' "${CYAN}========================================================${NC}"
         printf '%s\n' "  ${CYAN}[1]${NC} 查看所有站点状态列表 ${DIM}(list)${NC}"
         printf '%s\n' "  ${CYAN}[2]${NC} 新增站点并配置/签发证书 ${DIM}(add)${NC}"
@@ -867,9 +1059,10 @@ interactive_menu() {
         printf '%s\n' "  ${CYAN}[6]${NC} 删除站点或清理证书 ${DIM}(remove)${NC}"
         printf '%s\n' "  ${CYAN}[7]${NC} 手动触发证书续期与同步 ${DIM}(renew)${NC}"
         printf '%s\n' "  ${CYAN}[8]${NC} 测试配置并重载 Nginx ${DIM}(nginx -t && reload)${NC}"
+        printf '%s\n' "  ${CYAN}[9]${NC} 检查并升级脚本 ${DIM}(update)${NC}"
         printf '%s\n' "  ${DIM}[0] 退出面板${NC}"
         printf '%s\n' "${DIM}--------------------------------------------------------${NC}"
-        read -rp "请选择操作编号 [0-8]: " action
+        read -rp "请选择操作编号 [0-9]: " action
         case "${action:-}" in
             1) cmd_list ;;
             2) cmd_add || true ;;
@@ -879,8 +1072,9 @@ interactive_menu() {
             6) cmd_remove || true ;;
             7) cmd_renew || true ;;
             8) nginx -t && systemctl reload nginx && log_ok "Nginx 配置测试通过并已重载。" || true ;;
+            9) cmd_update || true ;;
             0|q|Q) log_info "已退出管理面板。"; exit 0 ;;
-            *) log_warn "无效选项，请输入 0 到 8 之间的数字。" ;;
+            *) log_warn "无效选项，请输入 0 到 9 之间的数字。" ;;
         esac
     done
 }
@@ -898,6 +1092,7 @@ else
         remove)  cmd_remove "$@" ;;
         list)    cmd_list ;;
         renew)   cmd_renew ;;
+        update)  cmd_update ;;
         menu)    interactive_menu ;;
         *)       usage ;;
     esac
