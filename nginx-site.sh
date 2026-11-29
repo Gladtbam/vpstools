@@ -1,0 +1,783 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $EUID -ne 0 ]]; then
+    echo "[ERROR] 请使用 root 权限运行此脚本"
+    exit 1
+fi
+
+for bin in nginx certbot; do
+    if ! command -v "$bin" >/dev/null 2>&1; then
+        echo "[ERROR] 未检测到 ${bin}，请先运行 nginx-init.sh 完成安装与初始化"
+        exit 1
+    fi
+done
+
+SSL_BASE_DIR="/etc/nginx/ssl"
+ACME_ENV_FILE="${SSL_BASE_DIR}/.acme.env"
+CF_CRED_FILE="${SSL_BASE_DIR}/.cloudflare.ini"
+SITES_AVAIL="/etc/nginx/sites-available"
+SITES_ENAB="/etc/nginx/sites-enabled"
+
+if [[ ! -d "$SSL_BASE_DIR" || ! -f "$ACME_ENV_FILE" ]]; then
+    echo "[ERROR] 未检测到初始化配置 ${ACME_ENV_FILE}，请先运行 nginx-init.sh"
+    exit 1
+fi
+
+for dir in "$SITES_AVAIL" "$SITES_ENAB" "/etc/nginx/snippets"; do
+    [[ ! -d "$dir" ]] && mkdir -p "$dir"
+done
+
+# shellcheck source=/dev/null
+source "$ACME_ENV_FILE"
+
+usage() {
+    cat << EOF
+用法: $0 [命令] [参数]
+  (不带任何参数直接运行 $0 将进入交互式管理菜单)
+
+管理命令:
+  add                         交互式或命令行生成新站点并自动签发/复用证书
+  edit    [主域名]            修改已有站点的后端地址、CF防护、缓冲模式或限流策略
+  enable  [主域名]            启用站点 (不传域名则弹出交互列表选择)
+  disable [主域名]            禁用站点 (不传域名则弹出交互列表选择)
+  remove  [主域名]            删除站点 (不传域名则弹出交互列表选择)
+  list                        列出当前所有站点状态、代理模式、防护、限流与证书路径
+  renew                       手动触发所有证书续期检测并同步至 ${SSL_BASE_DIR}
+
+add / edit 可选非交互参数:
+  $0 add  -d <主域名> [-s <附加域名>] [-b <后端地址>] [-m <dns-cf|http>] [-c <0|1|2>] [-p <std|stream>] [-r <0|1|2>]
+  $0 edit -d <主域名> [-b <新后端地址>] [-c <0|1|2>] [-p <std|stream>] [-r <0|1|2>]
+    -c 0|1|2      : CF 回源防护 (0=关闭, 1=仅CF IP, 2=CF IP + mTLS)
+    -p std|stream : 反代缓冲模式 (std=标准Web缓冲, stream=流媒体/SSE无缓冲)
+    -r 0|1|2      : 请求频率限制 (0=不限流, 1=宽松20r/s+50突发, 2=严格5r/s+15突发)
+EOF
+    exit 1
+}
+
+select_site_interactive() {
+    local filter="${1:-all}"
+    local prompt_title="${2:-请选择要操作的站点}"
+    SELECTED_DOMAIN=""
+
+    shopt -s nullglob
+    local all_files=("${SITES_AVAIL}"/*.conf)
+    local candidates=()
+
+    for f in "${all_files[@]}"; do
+        local d
+        d=$(basename "$f" .conf)
+        local is_enab=0
+        [[ -L "${SITES_ENAB}/${d}.conf" ]] && is_enab=1
+
+        if [[ "$filter" == "enabled" && $is_enab -eq 1 ]]; then
+            candidates+=("$d")
+        elif [[ "$filter" == "disabled" && $is_enab -eq 0 ]]; then
+            candidates+=("$d")
+        elif [[ "$filter" == "all" ]]; then
+            candidates+=("$d")
+        fi
+    done
+
+    if [[ ${#candidates[@]} -eq 0 ]]; then
+        echo "[INFO] 当前没有符合条件 (${filter}) 的站点。"
+        return 1
+    fi
+
+    echo "----------------------------------------------------------------------------------------"
+    echo "${prompt_title}:"
+    local i=1
+    for d in "${candidates[@]}"; do
+        local st="DISABLED"
+        [[ -L "${SITES_ENAB}/${d}.conf" ]] && st="ENABLED"
+        local f="${SITES_AVAIL}/${d}.conf"
+        local backend
+        backend=$(grep -oE 'Backend: [^ ]+' "$f" | cut -d' ' -f2 || echo "custom")
+        local profile
+        profile=$(grep -oE 'Profile: [^ ]+' "$f" | cut -d' ' -f2 || echo "std")
+        local cf_mode
+        cf_mode=$(grep -oE 'CF-Mode: [0-9]+' "$f" | cut -d' ' -f2 || echo "0")
+        local rl_mode
+        rl_mode=$(grep -oE 'RateLimit: [0-9]+' "$f" | cut -d' ' -f2 || echo "0")
+        printf "  [%d] %-22s (%-8s | %s | Prof:%-6s | CF:%s | RL:%s)\n" \
+            "$i" "$d" "$st" "$backend" "$profile" "$cf_mode" "$rl_mode"
+        ((i++))
+    done
+    echo "  [0] 取消并返回"
+    echo "----------------------------------------------------------------------------------------"
+
+    while true; do
+        read -rp "请输入编号 [0-$((i-1))]: " idx
+        idx="${idx:-0}"
+        if [[ "$idx" == "0" ]]; then
+            echo "已取消操作。"
+            return 1
+        elif [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx < i )); then
+            SELECTED_DOMAIN="${candidates[$((idx-1))]}"
+            return 0
+        else
+            echo "[WARN] 输入无效，请输入 0 到 $((i-1)) 之间的数字。"
+        fi
+    done
+}
+
+sync_cert_to_nginx_ssl() {
+    local cert_name="$1"
+    local src_dir="/etc/letsencrypt/live/${cert_name}"
+    local target_dir="${SSL_BASE_DIR}/${cert_name}"
+
+    if [[ ! -f "${src_dir}/fullchain.pem" || ! -f "${src_dir}/privkey.pem" ]]; then
+        echo "[ERROR] 源证书文件不存在: ${src_dir}"
+        return 1
+    fi
+
+    if [[ ! -d "$target_dir" ]]; then
+        mkdir -p "$target_dir"
+        chmod 700 "$target_dir"
+    fi
+
+    cp -Lf "${src_dir}/fullchain.pem" "${target_dir}/fullchain.pem"
+    cp -Lf "${src_dir}/privkey.pem" "${target_dir}/privkey.pem"
+    chmod 644 "${target_dir}/fullchain.pem"
+    chmod 600 "${target_dir}/privkey.pem"
+}
+
+# ==============================================================================
+# 统一配置渲染函数 (供 add 和 edit 共同调用)
+# ==============================================================================
+render_vhost_conf() {
+    local domain="$1"
+    local nginx_server_names="$2"
+    local backend="$3"
+    local cf_only="$4"
+    local proxy_profile="$5"
+    local rate_limit="$6"
+    local cert_dir_name="$7"
+
+    local vhost_avail="${SITES_AVAIL}/${domain}.conf"
+    local proxy_snippet="/etc/nginx/snippets/modern-proxy.conf"
+    if [[ "$proxy_profile" == "stream" ]]; then
+        proxy_snippet="/etc/nginx/snippets/stream-proxy.conf"
+    elif [[ "$proxy_profile" != "std" ]]; then
+        echo "[ERROR] 不支持的代理模式: ${proxy_profile} (仅支持 std 或 stream)"
+        return 1
+    fi
+
+    local rl_block=""
+    if [[ "$rate_limit" == "1" ]]; then
+        if [[ ! -f "/etc/nginx/snippets/ratelimit-normal.conf" ]]; then
+            echo "[ERROR] 缺少 /etc/nginx/snippets/ratelimit-normal.conf，请先运行 nginx-init.sh 更新全局配置"
+            return 1
+        fi
+        rl_block=$'        include /etc/nginx/snippets/ratelimit-normal.conf;'
+    elif [[ "$rate_limit" == "2" ]]; then
+        if [[ ! -f "/etc/nginx/snippets/ratelimit-strict.conf" ]]; then
+            echo "[ERROR] 缺少 /etc/nginx/snippets/ratelimit-strict.conf，请先运行 nginx-init.sh 更新全局配置"
+            return 1
+        fi
+        rl_block=$'        include /etc/nginx/snippets/ratelimit-strict.conf;'
+    elif [[ "$rate_limit" != "0" ]]; then
+        echo "[ERROR] 不支持的限流等级: ${rate_limit} (仅支持 0, 1, 2)"
+        return 1
+    fi
+
+    for snippet in "/etc/nginx/snippets/modern-ssl.conf" "$proxy_snippet"; do
+        if [[ ! -f "$snippet" ]]; then
+            echo "[ERROR] 缺少基础模板文件 ${snippet}，请先运行 nginx-init.sh"
+            return 1
+        fi
+    done
+
+    local nginx_ver
+    nginx_ver=$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+    if dpkg --compare-versions "$nginx_ver" ge "1.25.1"; then
+        local listen_v4="listen 443 ssl;"
+        local listen_v6="listen [::]:443 ssl;"
+        local http2_dir="http2 on;"
+    else
+        local listen_v4="listen 443 ssl http2;"
+        local listen_v6="listen [::]:443 ssl http2;"
+        local http2_dir="# http2 enabled in listen"
+    fi
+
+    local cf_protection_block=""
+    if [[ "$cf_only" == "1" ]]; then
+        cf_protection_block=$'    # 仅允许 Cloudflare 回源 IP 访问\n    if ($is_cloudflare_node = 0) {\n        return 444;\n    }'
+    elif [[ "$cf_only" == "2" ]]; then
+        if [[ ! -f "/etc/nginx/snippets/cloudflare-mtls.conf" ]]; then
+            echo "[ERROR] 缺少 /etc/nginx/snippets/cloudflare-mtls.conf，请先运行 nginx-init.sh"
+            return 1
+        fi
+        cf_protection_block=$'    # 仅允许 Cloudflare 回源 IP 访问 + mTLS 双向认证\n    include /etc/nginx/snippets/cloudflare-mtls.conf;\n    if ($is_cloudflare_node = 0) {\n        return 444;\n    }'
+    elif [[ "$cf_only" != "0" ]]; then
+        echo "[ERROR] 不支持的 CF 防护等级: ${cf_only} (仅支持 0, 1, 2)"
+        return 1
+    fi
+
+    local upstream_name
+    upstream_name="backend_$(echo "$domain" | tr '.-' '__')"
+    local backend_host_port="${backend#http://}"
+    backend_host_port="${backend_host_port#https://}"
+    local backend_proto="http"
+    [[ "$backend" =~ ^https:// ]] && backend_proto="https"
+
+    cat << EOF > "$vhost_avail"
+# Managed by nginx-site.sh | Backend: ${backend} | CF-Mode: ${cf_only} | Profile: ${proxy_profile} | RateLimit: ${rate_limit}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${nginx_server_names};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root ${WEBROOT};
+        default_type "text/plain";
+        allow all;
+    }
+
+    location / {
+        return 301 https://\$host\$request_uri;
+    }
+}
+
+upstream ${upstream_name} {
+    server ${backend_host_port};
+    keepalive 32;
+}
+
+server {
+    ${listen_v4}
+    ${listen_v6}
+    ${http2_dir}
+
+    server_name ${nginx_server_names};
+
+    ssl_certificate     ${SSL_BASE_DIR}/${cert_dir_name}/fullchain.pem;
+    ssl_certificate_key ${SSL_BASE_DIR}/${cert_dir_name}/privkey.pem;
+
+    include /etc/nginx/snippets/modern-ssl.conf;
+${cf_protection_block}
+
+    location / {
+${rl_block:+${rl_block}$'\n'}        proxy_pass ${backend_proto}://${upstream_name};
+        include ${proxy_snippet};
+    }
+}
+EOF
+}
+
+# ==============================================================================
+# 核心功能：新增站点与证书签发/复用
+# ==============================================================================
+cmd_add() {
+    local domain=""
+    local extra_domains=""
+    local backend=""
+    local mode=""
+    local cf_only=""
+    local proxy_profile=""
+    local rate_limit=""
+    local OPTIND=1
+
+    while getopts "d:s:b:m:c:p:r:" opt; do
+        case "$opt" in
+            d) domain="$OPTARG" ;;
+            s) extra_domains="$OPTARG" ;;
+            b) backend="$OPTARG" ;;
+            m) mode="$OPTARG" ;;
+            c) cf_only="$OPTARG" ;;
+            p) proxy_profile="$OPTARG" ;;
+            r) rate_limit="$OPTARG" ;;
+            *) usage ;;
+        esac
+    done
+
+    local is_interactive=0
+    [[ -z "$domain" ]] && is_interactive=1
+
+    if [[ -z "$domain" ]]; then
+        echo "--------------------------------------------------------"
+        read -rp "1. 请输入站点主域名 (例如 example.com 或 sub.example.com): " domain
+        [[ -z "$domain" ]] && { echo "[ERROR] 主域名不能为空"; return 1; }
+    fi
+
+    local vhost_avail="${SITES_AVAIL}/${domain}.conf"
+    local vhost_enab="${SITES_ENAB}/${domain}.conf"
+
+    if [[ -f "$vhost_avail" ]]; then
+        read -rp "[WARN] 站点配置文件 ${vhost_avail} 已存在，是否覆盖? (若仅需调整参数建议使用 edit) [y/N]: " overwrite_vhost
+        if [[ ! "${overwrite_vhost:-N}" =~ ^[Yy]$ ]]; then
+            echo "已取消操作。"
+            return 0
+        fi
+    fi
+
+    if [[ $is_interactive -eq 1 ]]; then
+        read -rp "2. 附加域名/泛域名 (多个用逗号分隔，如 *.${domain}，留空跳过): " extra_domains
+    fi
+
+    if [[ -z "$backend" ]]; then
+        read -rp "3. 反向代理后端地址 [http://127.0.0.1:8080]: " backend
+        backend="${backend:-http://127.0.0.1:8080}"
+    fi
+    if [[ ! "$backend" =~ ^https?:// ]]; then
+        backend="http://${backend}"
+    fi
+
+    local cert_dir_name="$domain"
+    local need_issue="Y"
+    local parent_domain="${domain#*.}"
+
+    if [[ -f "${SSL_BASE_DIR}/${domain}/fullchain.pem" && -f "${SSL_BASE_DIR}/${domain}/privkey.pem" ]]; then
+        read -rp "4. [检测] 发现已存在 ${SSL_BASE_DIR}/${domain}/ 证书，是否直接复用? [Y/n]: " reuse_self
+        if [[ "${reuse_self:-Y}" =~ ^[Yy]$ ]]; then
+            need_issue="N"
+        fi
+    elif [[ "$parent_domain" != "$domain" && -f "${SSL_BASE_DIR}/${parent_domain}/fullchain.pem" ]]; then
+        read -rp "4. [检测] 发现父域名证书 ${SSL_BASE_DIR}/${parent_domain}/，是否直接复用该泛域名证书? [Y/n]: " reuse_parent
+        if [[ "${reuse_parent:-Y}" =~ ^[Yy]$ ]]; then
+            cert_dir_name="$parent_domain"
+            need_issue="N"
+        fi
+    fi
+
+    if [[ "$need_issue" == "Y" && -z "$mode" ]]; then
+        echo "4. 请选择证书签发验证方式:"
+        echo "   [1] dns-cf : 使用已保存的 Cloudflare Token 验证 (支持泛域名/无需开放80端口)"
+        echo "   [2] http   : 使用 Webroot HTTP-01 验证 (需域名已解析到本机且开放80端口)"
+        local def_m="1"
+        [[ -z "${CF_API_TOKEN:-}" ]] && def_m="2"
+        read -rp "   请选择 [1-2, 默认 ${def_m}]: " m_choice
+        m_choice="${m_choice:-$def_m}"
+        [[ "$m_choice" == "1" ]] && mode="dns-cf" || mode="http"
+    fi
+
+    if [[ -z "$cf_only" ]]; then
+        echo "5. 请选择源站访问防护策略:"
+        echo "   [0] 不限制，允许任何客户端直连 (默认)"
+        echo "   [1] 仅允许 Cloudflare 节点 IP 回源访问"
+        echo "   [2] 仅允许 Cloudflare 节点 IP 回源 + 开启 mTLS (Authenticated Origin Pulls)"
+        read -rp "   请选择 [0-2, 默认 0]: " cf_only
+        cf_only="${cf_only:-0}"
+    fi
+
+    if [[ -z "$proxy_profile" ]]; then
+        echo "6. 请选择反向代理工作模式:"
+        echo "   [1] std    : 标准 Web / API 模式 (开启缓冲池、100M 请求体限制，默认)"
+        echo "   [2] stream : 流媒体 / SSE 无缓冲模式 (适合音视频/大文件/AI流，关闭缓冲与体积限制)"
+        read -rp "   请选择 [1-2, 默认 1]: " p_choice
+        p_choice="${p_choice:-1}"
+        [[ "$p_choice" == "2" ]] && proxy_profile="stream" || proxy_profile="std"
+    fi
+
+    if [[ -z "$rate_limit" ]]; then
+        echo "7. 请选择单 IP 请求速率限制策略 (防御 CC 与恶意爬虫):"
+        echo "   [0] 不限制 (默认)"
+        echo "   [1] 宽松防刷 (normal: 平均 20r/s, 允许突发 50, 最大 60 并发连接)"
+        echo "   [2] 严格保护 (strict: 平均 5r/s,  允许突发 15, 最大 20 并发连接)"
+        read -rp "   请选择 [0-2, 默认 0]: " rate_limit
+        rate_limit="${rate_limit:-0}"
+    fi
+
+    local certbot_domains=("-d" "$domain")
+    local nginx_server_names="$domain"
+    if [[ -n "$extra_domains" ]]; then
+        IFS=',' read -ra ADDR <<< "$extra_domains"
+        for d in "${ADDR[@]}"; do
+            local d_trimmed
+            d_trimmed=$(echo "$d" | xargs)
+            [[ -z "$d_trimmed" ]] && continue
+            certbot_domains+=("-d" "$d_trimmed")
+            nginx_server_names+=" $d_trimmed"
+        done
+    fi
+
+    if [[ "$need_issue" == "Y" ]]; then
+        echo ">>> [1/3] 正在通过 Certbot 申请证书 (${mode} 模式)..."
+        if [[ "$mode" == "http" ]]; then
+            if [[ ! -d "$WEBROOT" ]]; then
+                mkdir -p "$WEBROOT"
+                chown www-data:www-data "$WEBROOT"
+            fi
+
+            if [[ ! -f "${SSL_BASE_DIR}/${domain}/fullchain.pem" ]]; then
+                cat << EOF > "$vhost_avail"
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${nginx_server_names};
+    location ^~ /.well-known/acme-challenge/ {
+        root ${WEBROOT};
+        default_type "text/plain";
+        allow all;
+    }
+}
+EOF
+                [[ ! -L "$vhost_enab" ]] && ln -sf "$vhost_avail" "$vhost_enab"
+                nginx -t && systemctl reload nginx
+            fi
+
+            certbot certonly --webroot -w "$WEBROOT" \
+                --cert-name "$domain" \
+                "${certbot_domains[@]}" \
+                --email "$ACME_EMAIL" \
+                --key-type ecdsa \
+                --non-interactive --agree-tos --keep-until-expiring --expand
+
+        elif [[ "$mode" == "dns-cf" ]]; then
+            if [[ ! -f "$CF_CRED_FILE" ]]; then
+                echo "[ERROR] 未找到 Cloudflare Token 配置文件 ${CF_CRED_FILE}，请先运行 nginx-init.sh"
+                return 1
+            fi
+            if ! dpkg-query -W -f='${Status}' python3-certbot-dns-cloudflare 2>/dev/null | grep -q "install ok installed"; then
+                echo "[ERROR] 未安装 python3-certbot-dns-cloudflare 插件，请先运行 nginx-init.sh"
+                return 1
+            fi
+
+            certbot certonly --dns-cloudflare \
+                --dns-cloudflare-credentials "$CF_CRED_FILE" \
+                --dns-cloudflare-propagation-seconds 20 \
+                --cert-name "$domain" \
+                "${certbot_domains[@]}" \
+                --email "$ACME_EMAIL" \
+                --key-type ecdsa \
+                --non-interactive --agree-tos --keep-until-expiring --expand
+        else
+            echo "[ERROR] 不支持的验证模式: $mode"
+            return 1
+        fi
+
+        echo ">>> [2/3] 同步证书至 ${SSL_BASE_DIR}/${domain}/ ..."
+        sync_cert_to_nginx_ssl "$domain"
+    else
+        echo ">>> [1/3] 复用已有证书: ${SSL_BASE_DIR}/${cert_dir_name}/"
+        echo ">>> [2/3] 跳过证书签发与同步步骤。"
+    fi
+
+    echo ">>> [3/3] 生成并启用 Nginx 站点配置..."
+    render_vhost_conf "$domain" "$nginx_server_names" "$backend" "$cf_only" "$proxy_profile" "$rate_limit" "$cert_dir_name"
+
+    if [[ ! -L "$vhost_enab" ]]; then
+        ln -sf "$vhost_avail" "$vhost_enab"
+    fi
+    nginx -t && systemctl reload nginx
+
+    echo "========================================================"
+    echo "站点 [${domain}] 配置并启用成功！"
+    echo "配置文件 : ${vhost_avail}"
+    echo "后端地址 : ${backend}"
+    echo "代理模式 : ${proxy_profile}"
+    echo "CF 防护  : Mode ${cf_only}"
+    echo "限流等级 : Level ${rate_limit}"
+    echo "证书路径 : ${SSL_BASE_DIR}/${cert_dir_name}/fullchain.pem"
+    echo "========================================================"
+}
+
+# ==============================================================================
+# 核心功能：修改已有站点配置 (edit)
+# ==============================================================================
+cmd_edit() {
+    local domain=""
+    local new_backend=""
+    local new_cf_only=""
+    local new_profile=""
+    local new_ratelimit=""
+    local OPTIND=1
+
+    if [[ $# -gt 0 && ! "$1" =~ ^- ]]; then
+        domain="$1"
+        shift
+    fi
+
+    while getopts "d:b:c:p:r:" opt; do
+        case "$opt" in
+            d) domain="$OPTARG" ;;
+            b) new_backend="$OPTARG" ;;
+            c) new_cf_only="$OPTARG" ;;
+            p) new_profile="$OPTARG" ;;
+            r) new_ratelimit="$OPTARG" ;;
+            *) usage ;;
+        esac
+    done
+
+    local is_interactive=0
+    if [[ -z "$new_backend" && -z "$new_cf_only" && -z "$new_profile" && -z "$new_ratelimit" ]]; then
+        is_interactive=1
+    fi
+
+    if [[ -z "$domain" ]]; then
+        select_site_interactive "all" "请选择要【修改配置】的站点" || return 0
+        domain="$SELECTED_DOMAIN"
+    fi
+
+    local vhost_avail="${SITES_AVAIL}/${domain}.conf"
+    if [[ ! -f "$vhost_avail" ]]; then
+        echo "[ERROR] 站点配置文件不存在: ${vhost_avail}"
+        return 1
+    fi
+
+    local cur_backend
+    cur_backend=$(grep -oE 'Backend: [^ ]+' "$vhost_avail" | head -n1 | cut -d' ' -f2 || echo "http://127.0.0.1:8080")
+    local cur_cf_mode
+    cur_cf_mode=$(grep -oE 'CF-Mode: [0-9]+' "$vhost_avail" | head -n1 | cut -d' ' -f2 || echo "0")
+    local cur_profile
+    cur_profile=$(grep -oE 'Profile: [^ ]+' "$vhost_avail" | head -n1 | cut -d' ' -f2 || echo "std")
+    local cur_ratelimit
+    cur_ratelimit=$(grep -oE 'RateLimit: [0-9]+' "$vhost_avail" | head -n1 | cut -d' ' -f2 || echo "0")
+
+    local cur_server_names
+    cur_server_names=$(sed -n 's/^[[:space:]]*server_name[[:space:]]\+\([^;]*\);.*/\1/p' "$vhost_avail" | head -n1 | xargs)
+    [[ -z "$cur_server_names" ]] && cur_server_names="$domain"
+
+    local cur_cert_line
+    cur_cert_line=$(sed -n 's/^[[:space:]]*ssl_certificate[[:space:]]\+\([^;]*\);.*/\1/p' "$vhost_avail" | head -n1 | xargs)
+    local cur_cert_dir_name="$domain"
+    if [[ -n "$cur_cert_line" ]]; then
+        cur_cert_dir_name=$(basename "$(dirname "$cur_cert_line")")
+    fi
+
+    if [[ $is_interactive -eq 1 ]]; then
+        echo "--------------------------------------------------------"
+        echo "正在修改站点: [${domain}]"
+        echo "关联域名列表: ${cur_server_names}"
+        echo "当前证书目录: ${SSL_BASE_DIR}/${cur_cert_dir_name}/"
+        echo "(提示: 直接按回车键将保持对应项的当前值不变)"
+        echo "--------------------------------------------------------"
+
+        read -rp "1. 反向代理后端地址 [当前: ${cur_backend}]: " input_backend
+        new_backend="${input_backend:-$cur_backend}"
+
+        echo ""
+        echo "2. 源站访问防护策略 (当前: ${cur_cf_mode}):"
+        echo "   [0] 不限制，允许任何客户端直连"
+        echo "   [1] 仅允许 Cloudflare 节点 IP 回源访问"
+        echo "   [2] 仅允许 Cloudflare 节点 IP 回源 + 开启 mTLS (Authenticated Origin Pulls)"
+        read -rp "   请选择 [0-2, 默认保持 ${cur_cf_mode}]: " input_cf
+        new_cf_only="${input_cf:-$cur_cf_mode}"
+
+        echo ""
+        echo "3. 反向代理工作模式 (当前: ${cur_profile}):"
+        echo "   [1] std    : 标准 Web / API 缓冲模式 (8k 缓冲池 + 100M 请求体限制)"
+        echo "   [2] stream : 流媒体 / SSE 无缓冲模式 (关闭缓冲与体积限制 + 3600s 长连接)"
+        read -rp "   请选择 [1-2 或 std/stream, 默认保持 ${cur_profile}]: " input_prof
+        if [[ -z "$input_prof" ]]; then
+            new_profile="$cur_profile"
+        elif [[ "$input_prof" == "1" || "$input_prof" == "std" ]]; then
+            new_profile="std"
+        elif [[ "$input_prof" == "2" || "$input_prof" == "stream" ]]; then
+            new_profile="stream"
+        else
+            echo "[ERROR] 无效的代理模式输入: ${input_prof}"
+            return 1
+        fi
+
+        echo ""
+        echo "4. 单 IP 请求速率限制策略 (当前: ${cur_ratelimit}):"
+        echo "   [0] 不限制"
+        echo "   [1] 宽松防刷 (normal: 平均 20r/s, 允许突发 50, 最大 60 并发连接)"
+        echo "   [2] 严格保护 (strict: 平均 5r/s,  允许突发 15, 最大 20 并发连接)"
+        read -rp "   请选择 [0-2, 默认保持 ${cur_ratelimit}]: " input_rl
+        new_ratelimit="${input_rl:-$cur_ratelimit}"
+    else
+        new_backend="${new_backend:-$cur_backend}"
+        new_cf_only="${new_cf_only:-$cur_cf_mode}"
+        new_profile="${new_profile:-$cur_profile}"
+        new_ratelimit="${new_ratelimit:-$cur_ratelimit}"
+    fi
+
+    if [[ ! "$new_backend" =~ ^https?:// ]]; then
+        new_backend="http://${new_backend}"
+    fi
+
+    if [[ "$new_backend" == "$cur_backend" && "$new_cf_only" == "$cur_cf_mode" && "$new_profile" == "$cur_profile" && "$new_ratelimit" == "$cur_ratelimit" ]]; then
+        echo "[INFO] 配置未发生任何改变，无需更新。"
+        return 0
+    fi
+
+    local backup_file="${vhost_avail}.bak"
+    cp -f "$vhost_avail" "$backup_file"
+
+    if render_vhost_conf "$domain" "$cur_server_names" "$new_backend" "$new_cf_only" "$new_profile" "$new_ratelimit" "$cur_cert_dir_name"; then
+        if nginx -t; then
+            systemctl reload nginx
+            rm -f "$backup_file"
+            echo "========================================================"
+            echo "站点 [${domain}] 配置更新并重载成功！"
+            echo "  后端地址 : ${cur_backend}  -->  ${new_backend}"
+            echo "  CF 防护  : Mode ${cur_cf_mode}         -->  Mode ${new_cf_only}"
+            echo "  代理模式 : ${cur_profile}           -->  ${new_profile}"
+            echo "  限流等级 : Level ${cur_ratelimit}        -->  Level ${new_ratelimit}"
+            echo "========================================================"
+        else
+            echo "[ERROR] Nginx 配置语法测试失败，正在回滚至修改前配置..."
+            mv -f "$backup_file" "$vhost_avail"
+            return 1
+        fi
+    else
+        mv -f "$backup_file" "$vhost_avail"
+        return 1
+    fi
+}
+
+cmd_enable() {
+    local domain="${1:-}"
+    if [[ -z "$domain" ]]; then
+        select_site_interactive "disabled" "请选择要【启用】的站点" || return 0
+        domain="$SELECTED_DOMAIN"
+    fi
+    local vhost_avail="${SITES_AVAIL}/${domain}.conf"
+    local vhost_enab="${SITES_ENAB}/${domain}.conf"
+    [[ ! -f "$vhost_avail" ]] && { echo "[ERROR] 站点配置文件不存在: ${vhost_avail}"; return 1; }
+    [[ -L "$vhost_enab" ]] && { echo "[OK] 站点 [${domain}] 已处于启用状态。"; return 0; }
+    ln -sf "$vhost_avail" "$vhost_enab"
+    nginx -t && systemctl reload nginx
+    echo "[OK] 站点 [${domain}] 已成功启用。"
+}
+
+cmd_disable() {
+    local domain="${1:-}"
+    if [[ -z "$domain" ]]; then
+        select_site_interactive "enabled" "请选择要【禁用】的站点" || return 0
+        domain="$SELECTED_DOMAIN"
+    fi
+    local vhost_enab="${SITES_ENAB}/${domain}.conf"
+    [[ ! -L "$vhost_enab" && ! -f "$vhost_enab" ]] && { echo "[OK] 站点 [${domain}] 当前未启用。"; return 0; }
+    rm -f "$vhost_enab"
+    nginx -t && systemctl reload nginx
+    echo "[OK] 站点 [${domain}] 已禁用 (配置文件与证书仍保留)。"
+}
+
+cmd_remove() {
+    local domain="${1:-}"
+    if [[ -z "$domain" ]]; then
+        select_site_interactive "all" "请选择要【删除】的站点" || return 0
+        domain="$SELECTED_DOMAIN"
+    fi
+    read -rp "确认要删除站点 [${domain}] 的 Nginx 配置吗? [y/N]: " confirm_del
+    [[ ! "${confirm_del:-N}" =~ ^[Yy]$ ]] && { echo "已取消删除。"; return 0; }
+
+    local vhost_avail="${SITES_AVAIL}/${domain}.conf"
+    local vhost_enab="${SITES_ENAB}/${domain}.conf"
+    [[ -L "$vhost_enab" || -f "$vhost_enab" ]] && rm -f "$vhost_enab"
+    if [[ -f "$vhost_avail" ]]; then
+        rm -f "$vhost_avail"
+        nginx -t && systemctl reload nginx
+        echo "[CLEAN] 站点 [${domain}] 的 Nginx 配置已删除。"
+    fi
+
+    if [[ -d "${SSL_BASE_DIR}/${domain}" || -d "/etc/letsencrypt/live/${domain}" ]]; then
+        read -rp "是否同时删除该域名专属的 SSL 证书及 ${SSL_BASE_DIR}/${domain} 目录? [y/N]: " del_cert
+        if [[ "${del_cert:-N}" =~ ^[Yy]$ ]]; then
+            [[ -d "/etc/letsencrypt/live/${domain}" ]] && certbot delete --cert-name "$domain" --non-interactive || true
+            [[ -d "${SSL_BASE_DIR}/${domain}" ]] && rm -rf "${SSL_BASE_DIR:?}/${domain}"
+            echo "[CLEAN] 证书目录 ${SSL_BASE_DIR}/${domain} 已清理。"
+        fi
+    fi
+}
+
+cmd_list() {
+    printf "\n%-24s %-9s %-22s %-7s %-8s %-11s %-28s\n" "DOMAIN" "STATUS" "BACKEND" "PROFILE" "CF-MODE" "RATELIMIT" "CERT_PATH"
+    echo "-----------------------------------------------------------------------------------------------------------------------------"
+    shopt -s nullglob
+    local files=("${SITES_AVAIL}"/*.conf)
+    if [[ ${#files[@]} -eq 0 ]]; then
+        echo "(当前暂无已配置的站点)"
+        echo ""
+        return 0
+    fi
+    for f in "${files[@]}"; do
+        local domain
+        domain=$(basename "$f" .conf)
+        local status="DISABLED"
+        [[ -L "${SITES_ENAB}/${domain}.conf" ]] && status="ENABLED"
+
+        local backend
+        backend=$(grep -oE 'Backend: [^ ]+' "$f" | cut -d' ' -f2 || echo "custom")
+        local profile
+        profile=$(grep -oE 'Profile: [^ ]+' "$f" | cut -d' ' -f2 || echo "std")
+        local cf_mode
+        cf_mode=$(grep -oE 'CF-Mode: [0-9]+' "$f" | cut -d' ' -f2 || echo "0")
+        local cf_label="Off"
+        [[ "$cf_mode" == "1" ]] && cf_label="IP-Only"
+        [[ "$cf_mode" == "2" ]] && cf_label="IP+mTLS"
+
+        local rl_mode
+        rl_mode=$(grep -oE 'RateLimit: [0-9]+' "$f" | cut -d' ' -f2 || echo "0")
+        local rl_label="Off"
+        [[ "$rl_mode" == "1" ]] && rl_label="Normal(20r)"
+        [[ "$rl_mode" == "2" ]] && rl_label="Strict(5r)"
+
+        local cert_line
+        cert_line=$(grep -oE 'ssl_certificate\s+[^;]+' "$f" | head -n1 | awk '{print $2}' || true)
+        local cert_dir
+        cert_dir=$(dirname "${cert_line:-${SSL_BASE_DIR}/${domain}/fullchain.pem}")
+        local cert_status="${cert_dir}/ (缺失)"
+        [[ -f "${cert_dir}/fullchain.pem" ]] && cert_status="${cert_dir}/"
+
+        printf "%-24s %-9s %-22s %-7s %-8s %-11s %-28s\n" "$domain" "$status" "$backend" "$profile" "$cf_label" "$rl_label" "$cert_status"
+    done
+    echo ""
+}
+
+cmd_renew() {
+    echo ">>> 正在执行 Certbot 续期检测并同步至 ${SSL_BASE_DIR} ..."
+    certbot renew
+    shopt -s nullglob
+    for live_dir in /etc/letsencrypt/live/*; do
+        [[ ! -d "$live_dir" ]] && continue
+        local cname
+        cname=$(basename "$live_dir")
+        [[ -f "${live_dir}/fullchain.pem" ]] && sync_cert_to_nginx_ssl "$cname"
+    done
+    nginx -t && systemctl reload nginx
+    echo "[OK] 证书续期检测与同步完成。"
+}
+
+interactive_menu() {
+    while true; do
+        echo ""
+        echo "========================================================"
+        echo "           Nginx 站点与 SSL 证书交互式管理面板"
+        echo "========================================================"
+        echo "  [1] 查看所有站点状态列表 (list)"
+        echo "  [2] 新增站点并配置/签发证书 (add)"
+        echo "  [3] 修改已有站点配置参数 (edit)"
+        echo "  [4] 启用已禁用站点 (enable)"
+        echo "  [5] 禁用运行中站点 (disable)"
+        echo "  [6] 删除站点或清理证书 (remove)"
+        echo "  [7] 手动触发证书续期与同步 (renew)"
+        echo "  [8] 测试配置并重载 Nginx (nginx -t && reload)"
+        echo "  [0] 退出面板"
+        echo "--------------------------------------------------------"
+        read -rp "请选择操作编号 [0-8]: " action
+        case "${action:-}" in
+            1) cmd_list ;;
+            2) cmd_add || true ;;
+            3) cmd_edit || true ;;
+            4) cmd_enable || true ;;
+            5) cmd_disable || true ;;
+            6) cmd_remove || true ;;
+            7) cmd_renew || true ;;
+            8) nginx -t && systemctl reload nginx && echo "[OK] Nginx 配置测试通过并已重载。" || true ;;
+            0|q|Q) echo "已退出管理面板。"; exit 0 ;;
+            *) echo "[WARN] 无效选项，请输入 0 到 8 之间的数字。" ;;
+        esac
+    done
+}
+
+if [[ $# -eq 0 ]]; then
+    interactive_menu
+else
+    SUBCOMMAND="$1"
+    shift || true
+    case "$SUBCOMMAND" in
+        add)     cmd_add "$@" ;;
+        edit)    cmd_edit "$@" ;;
+        enable)  cmd_enable "$@" ;;
+        disable) cmd_disable "$@" ;;
+        remove)  cmd_remove "$@" ;;
+        list)    cmd_list ;;
+        renew)   cmd_renew ;;
+        menu)    interactive_menu ;;
+        *)       usage ;;
+    esac
+fi

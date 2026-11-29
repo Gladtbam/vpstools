@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $EUID -ne 0 ]]; then
+    echo "[ERROR] 请使用 root 权限运行此脚本"
+    exit 1
+fi
+
+SSL_BASE_DIR="/etc/nginx/ssl"
+ACME_ENV_FILE="${SSL_BASE_DIR}/.acme.env"
+CF_CRED_FILE="${SSL_BASE_DIR}/.cloudflare.ini"
+WEBROOT="/var/www/_letsencrypt"
+OVERWRITE_EXISTING="N"
+
+is_pkg_installed() {
+    local pkg="$1"
+    dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"
+}
+
+in_main_nginx_conf() {
+    local directive="$1"
+    grep -Eq "^[[:space:]]*${directive}[[:space:]]+" /etc/nginx/nginx.conf 2>/dev/null
+}
+
+ensure_dir() {
+    local dir="$1"
+    local mode="${2:-755}"
+    local owner="${3:-root:root}"
+
+    if [[ ! -d "$dir" ]]; then
+        echo "[CREATE] 创建目录: $dir"
+        mkdir -p "$dir"
+        chmod "$mode" "$dir"
+        chown "$owner" "$dir"
+    else
+        echo "[OK] 目录已存在: $dir"
+    fi
+}
+
+ensure_file() {
+    local filepath="$1"
+    local mode="${2:-644}"
+    local content="$3"
+
+    if [[ -f "$filepath" && ! "$OVERWRITE_EXISTING" =~ ^[Yy]$ ]]; then
+        echo "[SKIP] 文件已存在，跳过写入: $filepath"
+        return 0
+    fi
+
+    if [[ -f "$filepath" ]]; then
+        echo "[UPDATE] 覆盖更新文件: $filepath"
+    else
+        echo "[CREATE] 创建文件: $filepath"
+    fi
+
+    printf "%s\n" "$content" > "$filepath"
+    chmod "$mode" "$filepath"
+}
+
+echo "========================================================"
+echo "       Nginx + Certbot 全局初始化与安全性能基线"
+echo "========================================================"
+
+OLD_EMAIL=""
+OLD_CF_TOKEN=""
+if [[ -f "$ACME_ENV_FILE" ]]; then
+    echo "[INFO] 检测到已存在凭据文件: $ACME_ENV_FILE"
+    # shellcheck source=/dev/null
+    source "$ACME_ENV_FILE"
+    OLD_EMAIL="${ACME_EMAIL:-}"
+    OLD_CF_TOKEN="${CF_API_TOKEN:-}"
+fi
+
+read -rp "1. 请输入 Let's Encrypt 通知邮箱 [${OLD_EMAIL}]: " INPUT_EMAIL
+ACME_EMAIL="${INPUT_EMAIL:-$OLD_EMAIL}"
+if [[ -z "$ACME_EMAIL" ]]; then
+    echo "[ERROR] 邮箱不能为空"
+    exit 1
+fi
+
+read -rp "2. 请输入 Cloudflare API Token (留空则仅用 HTTP 验证) [${OLD_CF_TOKEN:+已配置}]: " INPUT_CF_TOKEN
+CF_API_TOKEN="${INPUT_CF_TOKEN:-$OLD_CF_TOKEN}"
+
+read -rp "3. 是否开启防 IP 直接扫描 (阻断未知 SNI 与 80 直连)? [Y/n]: " ENABLE_ANTI_SCAN
+ENABLE_ANTI_SCAN="${ENABLE_ANTI_SCAN:-Y}"
+
+if [[ -f "/etc/nginx/conf.d/00-global-proxy-ssl.conf" || -f "/etc/nginx/snippets/modern-ssl.conf" ]]; then
+    read -rp "4. 检测到部分 Nginx 全局配置或模板已存在，是否覆盖更新为最新限流增强版? [Y/n]: " OVERWRITE_EXISTING
+    OVERWRITE_EXISTING="${OVERWRITE_EXISTING:-Y}"
+fi
+
+echo ">>> [1/5] 检测 Nginx 与 Certbot 安装状态..."
+MISSING_PKGS=()
+command -v nginx >/dev/null 2>&1   || MISSING_PKGS+=("nginx")
+command -v certbot >/dev/null 2>&1 || MISSING_PKGS+=("certbot")
+command -v curl >/dev/null 2>&1    || MISSING_PKGS+=("curl")
+command -v openssl >/dev/null 2>&1 || MISSING_PKGS+=("openssl")
+
+if [[ -n "$CF_API_TOKEN" ]] && ! is_pkg_installed "python3-certbot-dns-cloudflare"; then
+    MISSING_PKGS+=("python3-certbot-dns-cloudflare")
+fi
+
+if [[ ${#MISSING_PKGS[@]} -gt 0 ]]; then
+    echo "[INSTALL] 正在通过 APT 安装缺失组件: ${MISSING_PKGS[*]}"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}"
+else
+    echo "[OK] 所有必需软件包均已就绪，跳过 apt 安装。"
+fi
+
+echo ">>> [2/5] 初始化目录结构与全局性能/安全/限流模板..."
+ensure_dir "/etc/nginx" "755"
+ensure_dir "/etc/nginx/conf.d" "755"
+ensure_dir "/etc/nginx/snippets" "755"
+ensure_dir "/etc/nginx/sites-available" "755"
+ensure_dir "/etc/nginx/sites-enabled" "755"
+ensure_dir "$SSL_BASE_DIR" "700"
+ensure_dir "$WEBROOT" "755" "www-data:www-data"
+
+cat << EOF > "$ACME_ENV_FILE"
+ACME_EMAIL="${ACME_EMAIL}"
+CF_API_TOKEN="${CF_API_TOKEN}"
+WEBROOT="${WEBROOT}"
+SSL_BASE_DIR="${SSL_BASE_DIR}"
+EOF
+chmod 600 "$ACME_ENV_FILE"
+
+if [[ -n "$CF_API_TOKEN" ]]; then
+    echo "dns_cloudflare_api_token = ${CF_API_TOKEN}" > "$CF_CRED_FILE"
+    chmod 600 "$CF_CRED_FILE"
+fi
+
+if [[ -f /etc/nginx/nginx.conf ]]; then
+    sed -i 's/#\s*server_tokens off;/server_tokens off;/' /etc/nginx/nginx.conf
+    sed -i 's/#\s*server_names_hash_bucket_size.*/server_names_hash_bucket_size 128;/' /etc/nginx/nginx.conf
+    if ! grep -q "sites-enabled" /etc/nginx/nginx.conf; then
+        ensure_file "/etc/nginx/conf.d/99-sites-enabled.conf" "644" "include /etc/nginx/sites-enabled/*.conf;"
+    fi
+fi
+
+if openssl list -tls-groups 2>/dev/null | grep -q "X25519MLKEM768"; then
+    ECDH_CURVES="X25519MLKEM768:X25519:prime256v1:secp384r1"
+    echo "[OK] 检测到 OpenSSL 支持后量子密码学，已启用 X25519MLKEM768 混合密钥交换"
+else
+    ECDH_CURVES="X25519:prime256v1:secp384r1"
+    echo "[INFO] 当前 OpenSSL 不支持 X25519MLKEM768，已使用标准高性能椭圆曲线: ${ECDH_CURVES}"
+fi
+
+# 1. 全局 HTTP 块优化与限流共享内存池定义
+GLOBAL_CONF_CONTENT="# 全局反向代理、SSL会话、压缩与限流内存池配置"$'\n'
+
+if ! in_main_nginx_conf "map_hash_bucket_size"; then
+    GLOBAL_CONF_CONTENT+="map_hash_bucket_size 128;"$'\n'
+fi
+
+if ! in_main_nginx_conf "server_names_hash_bucket_size"; then
+    GLOBAL_CONF_CONTENT+="server_names_hash_bucket_size 128;"$'\n'
+fi
+
+GLOBAL_CONF_CONTENT+=$'\n''map $http_upgrade $connection_upgrade {
+    default upgrade;
+    '\'''\''      close;
+}
+
+# ==========================================================
+# 全局请求频率与并发连接数限制共享内存池 (10m 约可跟踪 16 万个 IP)
+# ==========================================================
+limit_req_zone  $binary_remote_addr zone=req_normal:10m rate=20r/s;
+limit_req_zone  $binary_remote_addr zone=req_strict:10m rate=5r/s;
+limit_conn_zone $binary_remote_addr zone=conn_per_ip:10m;
+limit_req_status  429;
+limit_conn_status 429;
+'
+
+! in_main_nginx_conf "ssl_session_cache"   && GLOBAL_CONF_CONTENT+=$'\n'"ssl_session_cache   shared:SSL:10m;"
+! in_main_nginx_conf "ssl_session_timeout" && GLOBAL_CONF_CONTENT+=$'\n'"ssl_session_timeout 1d;"
+! in_main_nginx_conf "ssl_session_tickets" && GLOBAL_CONF_CONTENT+=$'\n'"ssl_session_tickets off;"
+
+! in_main_nginx_conf "client_header_timeout" && GLOBAL_CONF_CONTENT+=$'\n'"client_header_timeout 15s;"
+! in_main_nginx_conf "client_body_timeout"   && GLOBAL_CONF_CONTENT+=$'\n'"client_body_timeout   30s;"
+! in_main_nginx_conf "send_timeout"          && GLOBAL_CONF_CONTENT+=$'\n'"send_timeout          30s;"
+
+! in_main_nginx_conf "gzip_vary"       && GLOBAL_CONF_CONTENT+=$'\n'"gzip_vary       on;"
+! in_main_nginx_conf "gzip_proxied"    && GLOBAL_CONF_CONTENT+=$'\n'"gzip_proxied    any;"
+! in_main_nginx_conf "gzip_comp_level" && GLOBAL_CONF_CONTENT+=$'\n'"gzip_comp_level 5;"
+! in_main_nginx_conf "gzip_min_length" && GLOBAL_CONF_CONTENT+=$'\n'"gzip_min_length 1024;"
+! in_main_nginx_conf "gzip_types"      && GLOBAL_CONF_CONTENT+=$'\n'"gzip_types text/plain text/css text/xml text/javascript application/json application/javascript application/xml application/rss+xml image/svg+xml;"
+
+ensure_file "/etc/nginx/conf.d/00-global-proxy-ssl.conf" "644" "$GLOBAL_CONF_CONTENT"
+
+# 2. 生成两档可选限流规则 Snippets
+ensure_file "/etc/nginx/snippets/ratelimit-normal.conf" "644" '# 宽松防刷模式: 平均 20r/s，允许瞬时突发 50 个请求立即处理，单 IP 最大 60 并发连接
+limit_req  zone=req_normal burst=50 nodelay;
+limit_conn conn_per_ip 60;'
+
+ensure_file "/etc/nginx/snippets/ratelimit-strict.conf" "644" '# 严格防CC/爬虫模式: 平均 5r/s，允许瞬时突发 15 个请求立即处理，单 IP 最大 20 并发连接
+limit_req  zone=req_strict burst=15 nodelay;
+limit_conn conn_per_ip 20;'
+
+# 3. 现代 SSL 模板
+ensure_file "/etc/nginx/snippets/modern-ssl.conf" "644" "ssl_protocols             TLSv1.2 TLSv1.3;
+ssl_ecdh_curve            ${ECDH_CURVES};
+ssl_ciphers               ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+ssl_prefer_server_ciphers off;
+ssl_buffer_size           4k;
+
+add_header Strict-Transport-Security \"max-age=63072000; includeSubDomains\" always;
+add_header X-Frame-Options           \"SAMEORIGIN\" always;
+add_header X-Content-Type-Options    \"nosniff\" always;
+add_header Referrer-Policy           \"strict-origin-when-cross-origin\" always;"
+
+# 4. 标准与流媒体反代模板
+ensure_file "/etc/nginx/snippets/modern-proxy.conf" "644" 'proxy_http_version 1.1;
+proxy_set_header   Connection        "";
+proxy_set_header   Host              $host;
+proxy_set_header   X-Real-IP         $remote_addr;
+proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+proxy_set_header   X-Forwarded-Proto $scheme;
+proxy_set_header   X-Forwarded-Host  $host;
+proxy_set_header   X-Forwarded-Port  $server_port;
+proxy_set_header   Upgrade           $http_upgrade;
+proxy_set_header   Connection        $connection_upgrade;
+
+client_max_body_size    100m;
+client_body_buffer_size 128k;
+proxy_connect_timeout   60s;
+proxy_send_timeout      60s;
+proxy_read_timeout      60s;
+proxy_buffering         on;
+proxy_buffer_size       8k;
+proxy_buffers           8 8k;'
+
+ensure_file "/etc/nginx/snippets/stream-proxy.conf" "644" 'proxy_http_version 1.1;
+proxy_set_header   Connection        "";
+proxy_set_header   Host              $host;
+proxy_set_header   X-Real-IP         $remote_addr;
+proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
+proxy_set_header   X-Forwarded-Proto $scheme;
+proxy_set_header   X-Forwarded-Host  $host;
+proxy_set_header   X-Forwarded-Port  $server_port;
+proxy_set_header   Upgrade           $http_upgrade;
+proxy_set_header   Connection        $connection_upgrade;
+
+client_max_body_size     0;
+proxy_buffering          off;
+proxy_request_buffering  off;
+proxy_max_temp_file_size 0;
+proxy_connect_timeout    60s;
+proxy_send_timeout       3600s;
+proxy_read_timeout       3600s;'
+
+echo ">>> [3/5] 配置默认站点防扫描策略..."
+if [[ "$ENABLE_ANTI_SCAN" =~ ^[Yy]$ ]]; then
+    [[ -e /etc/nginx/sites-enabled/default || -L /etc/nginx/sites-enabled/default ]] && rm -f /etc/nginx/sites-enabled/default
+    ensure_file "/etc/nginx/conf.d/00-default-reject.conf" "644" 'server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    return 444;
+}
+
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}'
+else
+    [[ -f /etc/nginx/conf.d/00-default-reject.conf ]] && rm -f /etc/nginx/conf.d/00-default-reject.conf
+fi
+
+echo ">>> [4/5] 检测并配置 Cloudflare Origin Pull CA 证书与回源 IP 库..."
+CF_CA_FILE="${SSL_BASE_DIR}/cloudflare-origin-pull-ca.pem"
+if [[ ! -f "$CF_CA_FILE" ]]; then
+    curl -fsSL https://developers.cloudflare.com/ssl/static/authenticated_origin_pull_ca.pem -o "$CF_CA_FILE"
+    chmod 644 "$CF_CA_FILE"
+fi
+
+ensure_file "/etc/nginx/snippets/cloudflare-mtls.conf" "644" "ssl_client_certificate ${CF_CA_FILE};
+ssl_verify_client      on;"
+
+ensure_file "/usr/local/bin/update-cf-ips.sh" "755" '#!/usr/bin/env bash
+set -euo pipefail
+CF_IPV4=$(curl -fsSL https://www.cloudflare.com/ips-v4)
+CF_IPV6=$(curl -fsSL https://www.cloudflare.com/ips-v6)
+[[ -z "$CF_IPV4" || -z "$CF_IPV6" ]] && exit 1
+CONF_FILE="/etc/nginx/conf.d/01-cloudflare-realip.conf"
+TMP_FILE="${CONF_FILE}.tmp"
+{
+    echo "# 自动生成 (更新时间: $(date -Is))"
+    for ip in $CF_IPV4 $CF_IPV6; do echo "set_real_ip_from ${ip};"; done
+    echo "real_ip_header CF-Connecting-IP;"
+    echo "real_ip_recursive on;"
+    echo ""
+    echo "geo \$realip_remote_addr \$is_cloudflare_node {"
+    echo "    default 0;"
+    for ip in $CF_IPV4 $CF_IPV6; do echo "    ${ip} 1;"; done
+    echo "}"
+} > "$TMP_FILE"
+mv "$TMP_FILE" "$CONF_FILE"
+nginx -t >/dev/null 2>&1 && systemctl reload nginx || true'
+
+[[ ! -f "/etc/nginx/conf.d/01-cloudflare-realip.conf" ]] && /usr/local/bin/update-cf-ips.sh
+ensure_dir "/etc/cron.weekly" "755"
+[[ ! -L "/etc/cron.weekly/update-cf-ips" ]] && ln -sf /usr/local/bin/update-cf-ips.sh /etc/cron.weekly/update-cf-ips
+
+echo ">>> [5/5] 检测并配置证书自动同步钩子..."
+ensure_dir "/etc/letsencrypt/renewal-hooks/deploy" "755"
+ensure_file "/etc/letsencrypt/renewal-hooks/deploy/00-sync-nginx-ssl.sh" "755" '#!/usr/bin/env bash
+set -euo pipefail
+SSL_BASE_DIR="/etc/nginx/ssl"
+if [[ -n "${RENEWED_LINEAGE:-}" && -d "${RENEWED_LINEAGE}" ]]; then
+    CERT_NAME=$(basename "$RENEWED_LINEAGE")
+    TARGET_DIR="${SSL_BASE_DIR}/${CERT_NAME}"
+    [[ ! -d "$TARGET_DIR" ]] && mkdir -p "$TARGET_DIR"
+    cp -Lf "${RENEWED_LINEAGE}/fullchain.pem" "${TARGET_DIR}/fullchain.pem"
+    cp -Lf "${RENEWED_LINEAGE}/privkey.pem" "${TARGET_DIR}/privkey.pem"
+    chmod 644 "${TARGET_DIR}/fullchain.pem"
+    chmod 600 "${TARGET_DIR}/privkey.pem"
+fi
+nginx -t && systemctl reload nginx'
+
+nginx -t
+systemctl enable --now nginx
+systemctl enable --now certbot.timer
+
+echo "========================================================"
+echo "初始化完成！已预置 req_normal (20r/s) 与 req_strict (5r/s) 限流池。"
+echo "========================================================"
