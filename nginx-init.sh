@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.1.1"
+readonly VERSION="1.2.0"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -61,6 +61,7 @@ fi
 SSL_BASE_DIR="/etc/nginx/ssl"
 ACME_ENV_FILE="${SSL_BASE_DIR}/.acme.env"
 CF_CRED_FILE="${SSL_BASE_DIR}/.cloudflare.ini"
+ANTI_SCAN_CONF="/etc/nginx/conf.d/00-default-reject.conf"
 WEBROOT="/var/www/_letsencrypt"
 OVERWRITE_EXISTING="N"
 
@@ -133,8 +134,16 @@ fi
 read -rp "2. 请输入 Cloudflare API Token (留空则仅用 HTTP 验证) [${OLD_CF_TOKEN:+已配置}]: " INPUT_CF_TOKEN
 CF_API_TOKEN="${INPUT_CF_TOKEN:-$OLD_CF_TOKEN}"
 
-read -rp "3. 是否开启防 IP 直接扫描 (阻断未知 SNI 与 80 直连)? [Y/n]: " ENABLE_ANTI_SCAN
-ENABLE_ANTI_SCAN="${ENABLE_ANTI_SCAN:-Y}"
+if [[ -f "$ANTI_SCAN_CONF" ]]; then
+    read -rp "3. 是否开启防 IP 直接扫描 (阻断未知 SNI 与 80 直连) [当前: 已开启]? [Y/n]: " ENABLE_ANTI_SCAN
+    ENABLE_ANTI_SCAN="${ENABLE_ANTI_SCAN:-Y}"
+elif [[ -f "$ACME_ENV_FILE" || -f "/etc/nginx/conf.d/00-global-proxy-ssl.conf" ]]; then
+    read -rp "3. 是否开启防 IP 直接扫描 (阻断未知 SNI 与 80 直连) [当前: 已关闭]? [y/N]: " ENABLE_ANTI_SCAN
+    ENABLE_ANTI_SCAN="${ENABLE_ANTI_SCAN:-N}"
+else
+    read -rp "3. 是否开启防 IP 直接扫描 (阻断未知 SNI 与 80 直连)? [Y/n]: " ENABLE_ANTI_SCAN
+    ENABLE_ANTI_SCAN="${ENABLE_ANTI_SCAN:-Y}"
+fi
 
 if [[ -f "/etc/nginx/conf.d/00-global-proxy-ssl.conf" || -f "/etc/nginx/snippets/modern-ssl.conf" ]]; then
     read -rp "4. 检测到部分 Nginx 全局配置或模板已存在，是否覆盖更新为最新配置模板? [Y/n]: " OVERWRITE_EXISTING
@@ -304,8 +313,11 @@ proxy_read_timeout       3600s;'
 
 log_step ">>> [3/5] 配置默认站点防扫描策略..."
 if [[ "$ENABLE_ANTI_SCAN" =~ ^[Yy]$ ]]; then
-    [[ -e /etc/nginx/sites-enabled/default || -L /etc/nginx/sites-enabled/default ]] && rm -f /etc/nginx/sites-enabled/default
-    ensure_file "/etc/nginx/conf.d/00-default-reject.conf" "644" 'server {
+    if [[ -e /etc/nginx/sites-enabled/default || -L /etc/nginx/sites-enabled/default ]]; then
+        rm -f /etc/nginx/sites-enabled/default
+        printf '%s\n' "${YELLOW}[REMOVE]${NC} 已移除默认站点软链: /etc/nginx/sites-enabled/default"
+    fi
+    ensure_file "$ANTI_SCAN_CONF" "644" 'server {
     listen 80 default_server;
     listen [::]:80 default_server;
     server_name _;
@@ -319,7 +331,12 @@ server {
     ssl_reject_handshake on;
 }'
 else
-    [[ -f /etc/nginx/conf.d/00-default-reject.conf ]] && rm -f /etc/nginx/conf.d/00-default-reject.conf
+    if [[ -f "$ANTI_SCAN_CONF" ]]; then
+        rm -f "$ANTI_SCAN_CONF"
+        printf '%s\n' "${YELLOW}[REMOVE]${NC} 已关闭防 IP 直接扫描，删除: ${ANTI_SCAN_CONF}"
+    else
+        log_ok "防 IP 直接扫描当前为关闭状态，无需变更。"
+    fi
 fi
 
 log_step ">>> [4/5] 检测并配置 Cloudflare Origin Pull CA 证书与回源 IP 库..."
