@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.3.0"
+readonly VERSION="1.3.1"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -398,7 +398,7 @@ fi
 
 GLOBAL_CONF_CONTENT+=$'\n''map $http_upgrade $connection_upgrade {
     default upgrade;
-    '\'''\''      close;
+    '\'''\''      '\'''\'';
 }
 
 # ==========================================================
@@ -450,7 +450,6 @@ add_header Referrer-Policy           \"strict-origin-when-cross-origin\" always;
 
 # 4. 标准与流媒体反代模板
 ensure_file "/etc/nginx/snippets/modern-proxy.conf" "644" 'proxy_http_version 1.1;
-proxy_set_header   Connection        "";
 proxy_set_header   Host              $host;
 proxy_set_header   X-Real-IP         $remote_addr;
 proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
@@ -470,7 +469,6 @@ proxy_buffer_size       8k;
 proxy_buffers           8 8k;'
 
 ensure_file "/etc/nginx/snippets/stream-proxy.conf" "644" 'proxy_http_version 1.1;
-proxy_set_header   Connection        "";
 proxy_set_header   Host              $host;
 proxy_set_header   X-Real-IP         $remote_addr;
 proxy_set_header   X-Forwarded-For   $proxy_add_x_forwarded_for;
