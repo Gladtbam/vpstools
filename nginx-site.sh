@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.6.0"
+readonly VERSION="1.6.1"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
     RED=$'\033[0;31m'
@@ -1146,6 +1146,28 @@ cmd_add() {
         done
     fi
 
+    local had_avail=0
+    local had_enab=0
+    local backup_file=""
+    if [[ -f "$vhost_avail" ]]; then
+        had_avail=1
+        backup_file="${vhost_avail}.bak"
+        cp -f "$vhost_avail" "$backup_file"
+    fi
+    [[ -L "$vhost_enab" ]] && had_enab=1
+
+    rollback_add_vhost() {
+        if [[ $had_avail -eq 1 && -n "$backup_file" && -f "$backup_file" ]]; then
+            mv -f "$backup_file" "$vhost_avail"
+            [[ $had_enab -eq 0 ]] && rm -f "$vhost_enab"
+            log_warn "已回滚并恢复站点 [${domain}] 覆盖前的原配置。"
+        else
+            rm -f "$vhost_enab" "$vhost_avail" "${vhost_avail}.bak"
+            log_clean "已回滚并删除新建失败的站点 [${domain}] 配置 (${vhost_avail})。"
+        fi
+        nginx -t >/dev/null 2>&1 && systemctl reload nginx >/dev/null 2>&1 || true
+    }
+
     if [[ "$need_issue" == "Y" ]]; then
         log_step ">>> [1/3] 正在通过 Certbot 申请证书 (${mode} 模式)..."
         if [[ "$mode" == "http" ]]; then
@@ -1168,41 +1190,59 @@ server {
 }
 EOF
                 [[ ! -L "$vhost_enab" ]] && ln -sf "$vhost_avail" "$vhost_enab"
-                reload_nginx
+                if ! reload_nginx; then
+                    log_error "临时 HTTP 验证站点重载失败，正在回滚站点 [${domain}] 配置..."
+                    rollback_add_vhost
+                    return 1
+                fi
             fi
 
-            certbot certonly --webroot -w "$WEBROOT" \
+            if ! certbot certonly --webroot -w "$WEBROOT" \
                 --cert-name "$domain" \
                 "${certbot_domains[@]}" \
                 --email "$ACME_EMAIL" \
                 --key-type ecdsa \
-                --non-interactive --agree-tos --keep-until-expiring --expand
+                --non-interactive --agree-tos --keep-until-expiring --expand; then
+                log_error "Certbot HTTP-01 证书申请失败，正在回滚站点 [${domain}] 临时配置..."
+                rollback_add_vhost
+                return 1
+            fi
 
         elif [[ "$mode" == "dns-cf" ]]; then
             if [[ ! -f "$CF_CRED_FILE" ]]; then
                 log_error "未找到 Cloudflare Token 配置文件 ${CF_CRED_FILE}，请先运行 nginx-init.sh"
+                [[ -n "$backup_file" ]] && rm -f "$backup_file"
                 return 1
             fi
             if ! dpkg-query -W -f='${Status}' python3-certbot-dns-cloudflare 2>/dev/null | grep -q "install ok installed"; then
                 log_error "未安装 python3-certbot-dns-cloudflare 插件，请先运行 nginx-init.sh"
+                [[ -n "$backup_file" ]] && rm -f "$backup_file"
                 return 1
             fi
 
-            certbot certonly --dns-cloudflare \
+            if ! certbot certonly --dns-cloudflare \
                 --dns-cloudflare-credentials "$CF_CRED_FILE" \
                 --dns-cloudflare-propagation-seconds 20 \
                 --cert-name "$domain" \
                 "${certbot_domains[@]}" \
                 --email "$ACME_EMAIL" \
                 --key-type ecdsa \
-                --non-interactive --agree-tos --keep-until-expiring --expand
+                --non-interactive --agree-tos --keep-until-expiring --expand; then
+                log_error "Certbot DNS-01 证书申请失败"
+                [[ -n "$backup_file" ]] && rm -f "$backup_file"
+                return 1
+            fi
         else
             log_error "不支持的验证模式: $mode"
+            [[ -n "$backup_file" ]] && rm -f "$backup_file"
             return 1
         fi
 
         log_step ">>> [2/3] 同步证书至 ${SSL_BASE_DIR}/${domain}/ ..."
-        sync_cert_to_nginx_ssl "$domain"
+        if ! sync_cert_to_nginx_ssl "$domain"; then
+            rollback_add_vhost
+            return 1
+        fi
     else
         log_step ">>> [1/3] 复用已有证书: ${SSL_BASE_DIR}/${cert_dir_name}/"
         log_step ">>> [2/3] 跳过证书签发与同步步骤。"
@@ -1212,16 +1252,14 @@ EOF
     AOP_CA_FILE=""
     AOP_CERT_DIR=""
     if [[ "$cf_only" == "2" ]]; then
-        prepare_cloudflare_aop "$domain" "$aop_mode" || return 1
+        if ! prepare_cloudflare_aop "$domain" "$aop_mode"; then
+            rollback_add_vhost
+            return 1
+        fi
     fi
 
-    local backup_file=""
-    local had_enab=0
-    [[ -f "$vhost_avail" ]] && { backup_file="${vhost_avail}.bak"; cp -f "$vhost_avail" "$backup_file"; }
-    [[ -L "$vhost_enab" ]] && had_enab=1
-
     if ! render_vhost_conf "$domain" "$nginx_server_names" "$backend" "$cf_only" "$proxy_profile" "$rate_limit" "$cert_dir_name" "$aop_mode" "$AOP_CA_FILE"; then
-        [[ -n "$backup_file" && -f "$backup_file" ]] && mv -f "$backup_file" "$vhost_avail"
+        rollback_add_vhost
         return 1
     fi
 
@@ -1230,12 +1268,7 @@ EOF
     fi
     if ! reload_nginx; then
         log_error "Nginx 重载失败，正在回滚站点 [${domain}] 配置..."
-        if [[ -n "$backup_file" && -f "$backup_file" ]]; then
-            mv -f "$backup_file" "$vhost_avail"
-        else
-            rm -f "$vhost_avail"
-        fi
-        [[ $had_enab -eq 0 ]] && rm -f "$vhost_enab"
+        rollback_add_vhost
         return 1
     fi
     [[ -n "$backup_file" ]] && rm -f "$backup_file"
