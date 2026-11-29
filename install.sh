@@ -1,7 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.0.0"
+readonly VERSION="1.1.0"
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    RED=$'\033[0;31m'
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[0;33m'
+    BLUE=$'\033[0;34m'
+    CYAN=$'\033[0;36m'
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    NC=$'\033[0m'
+else
+    RED='' GREEN='' YELLOW='' BLUE='' CYAN='' BOLD='' DIM='' NC=''
+fi
+
+log_info()  { printf '%s\n' "${BLUE}[INFO]${NC} $*"; }
+log_ok()    { printf '%s\n' "${GREEN}[OK]${NC} $*"; }
+log_warn()  { printf '%s\n' "${YELLOW}[WARN]${NC} $*"; }
+log_error() { printf '%s\n' "${RED}[ERROR]${NC} $*" >&2; }
+log_step()  { printf '%s\n' "${BOLD}${CYAN}$*${NC}"; }
+log_skip()  { printf '%s\n' "${DIM}[SKIP] $*${NC}"; }
 
 REPO_OWNER="${VPSTOOLS_REPO_OWNER:-Gladtbam}"
 REPO_NAME="${VPSTOOLS_REPO_NAME:-vpstools}"
@@ -66,7 +86,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --ref)
             if [[ $# -lt 2 || -z "$2" ]]; then
-                echo "[ERROR] --ref 需要提供分支或标签名称"
+                log_error "--ref 需要提供分支或标签名称"
                 exit 1
             fi
             REPO_REF="$2"
@@ -75,7 +95,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --install-dir)
             if [[ $# -lt 2 || -z "$2" ]]; then
-                echo "[ERROR] --install-dir 需要提供目录路径"
+                log_error "--install-dir 需要提供目录路径"
                 exit 1
             fi
             INSTALL_DIR="$2"
@@ -98,7 +118,7 @@ while [[ $# -gt 0 ]]; do
             exit 0
             ;;
         *)
-            echo "[ERROR] 未知参数: $1"
+            log_error "未知参数: $1"
             usage
             exit 1
             ;;
@@ -106,7 +126,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ $SKIP_INIT -eq 1 && $INIT_ONLY -eq 1 ]]; then
-    echo "[ERROR] --skip-init 与 --init-only 不能同时使用"
+    log_error "--skip-init 与 --init-only 不能同时使用"
     exit 1
 fi
 
@@ -115,7 +135,7 @@ if [[ -z "$RAW_BASE_URL" ]]; then
 fi
 
 if [[ $EUID -ne 0 ]]; then
-    echo "[ERROR] 请使用 root 权限运行此安装脚本"
+    log_error "请使用 root 权限运行此安装脚本"
     exit 1
 fi
 
@@ -178,29 +198,29 @@ resolve_script() {
 
     if [[ $FORCE_REMOTE -eq 0 && -n "$SCRIPT_DIR" && -f "${SCRIPT_DIR}/${name}" ]]; then
         local_path="${SCRIPT_DIR}/${name}"
-        echo "[LOCAL] 使用本地脚本: ${local_path}"
+        printf '%s\n' "${BLUE}[LOCAL]${NC} 使用本地脚本: ${local_path}"
     else
         if ! command -v curl >/dev/null 2>&1; then
-            echo "[ERROR] 未检测到 curl，无法从远程下载 ${name}。请先安装 curl 或在本地仓库目录运行。"
+            log_error "未检测到 curl，无法从远程下载 ${name}。请先安装 curl 或在本地仓库目录运行。"
             exit 1
         fi
         ensure_tmp_dir
         local_path="${TMP_DIR}/${name}"
         local url="${RAW_BASE_URL}/${name}"
-        echo "[FETCH] 正在下载 ${url} ..."
+        printf '%s\n' "${BLUE}[FETCH]${NC} 正在下载 ${url} ..."
         if ! curl -fsSL "$url" -o "$local_path"; then
-            echo "[ERROR] 下载失败: ${url}"
+            log_error "下载失败: ${url}"
             exit 1
         fi
     fi
 
     if [[ ! -s "$local_path" ]]; then
-        echo "[ERROR] 脚本文件为空: ${local_path}"
+        log_error "脚本文件为空: ${local_path}"
         exit 1
     fi
 
     if ! bash -n "$local_path"; then
-        echo "[ERROR] 脚本语法校验失败: ${local_path}"
+        log_error "脚本语法校验失败: ${local_path}"
         exit 1
     fi
 
@@ -214,20 +234,20 @@ do_uninstall() {
 
     if [[ -f "$target_bin" || -L "$target_bin" ]]; then
         rm -f "$target_bin"
-        echo "[REMOVE] 已删除: ${target_bin}"
+        printf '%s\n' "${YELLOW}[REMOVE]${NC} 已删除: ${target_bin}"
         removed=1
     fi
 
     if [[ -L "$target_link" || -f "$target_link" ]]; then
         rm -f "$target_link"
-        echo "[REMOVE] 已删除: ${target_link}"
+        printf '%s\n' "${YELLOW}[REMOVE]${NC} 已删除: ${target_link}"
         removed=1
     fi
 
     if [[ $removed -eq 0 ]]; then
-        echo "[INFO] 未在 ${INSTALL_DIR} 中检测到已安装的 nginx-site。"
+        log_info "未在 ${INSTALL_DIR} 中检测到已安装的 nginx-site。"
     else
-        echo "[OK] nginx-site 卸载完成 (Nginx 站点配置与 SSL 证书已保留)。"
+        log_ok "nginx-site 卸载完成 (Nginx 站点配置与 SSL 证书已保留)。"
     fi
 }
 
@@ -239,13 +259,13 @@ run_nginx_init() {
     init_ver=$(extract_version "$init_script")
     init_ver="${init_ver:-unknown}"
 
-    echo ">>> 调用 nginx-init.sh (v${init_ver}) 执行环境初始化/基线更新..."
+    log_step ">>> 调用 nginx-init.sh (v${init_ver}) 执行环境初始化/基线更新..."
     if [[ $SCRIPT_FROM_STDIN -eq 1 && ! -t 0 ]]; then
         if [[ -r /dev/tty ]]; then
             bash "$init_script" </dev/tty
         else
-            echo "[ERROR] 检测到非交互终端，无法运行交互式初始化脚本 nginx-init.sh"
-            echo "        请在交互式终端运行，或使用 --skip-init 仅安装/升级 nginx-site"
+            log_error "检测到非交互终端，无法运行交互式初始化脚本 nginx-init.sh"
+            printf '%s\n' "        请在交互式终端运行，或使用 ${CYAN}--skip-init${NC} 仅安装/升级 nginx-site" >&2
             exit 1
         fi
     else
@@ -273,36 +293,36 @@ install_or_upgrade_nginx_site() {
 
     local action_label="安装"
     if [[ -z "$existing_file" ]]; then
-        echo "[INSTALL] 全新安装 nginx-site (v${target_ver}) -> ${target_bin}"
+        printf '%s\n' "${GREEN}[INSTALL]${NC} 全新安装 nginx-site (${BOLD}v${target_ver}${NC}) -> ${target_bin}"
         action_label="安装"
     else
         local installed_ver
         installed_ver=$(extract_version "$existing_file")
         if [[ -z "$installed_ver" ]]; then
-            echo "[UPGRADE] 检测到旧版 nginx-site (无版本号) -> 升级至 v${target_ver}"
+            printf '%s\n' "${GREEN}[UPGRADE]${NC} 检测到旧版 nginx-site (无版本号) -> 升级至 ${BOLD}v${target_ver}${NC}"
             action_label="升级"
         elif [[ "$target_ver" == "unknown" ]]; then
-            echo "[UPDATE] 更新 nginx-site: v${installed_ver} -> unknown"
+            printf '%s\n' "${YELLOW}[UPDATE]${NC} 更新 nginx-site: v${installed_ver} -> unknown"
             action_label="更新"
         else
             local cmp
             cmp=$(compare_versions "$installed_ver" "$target_ver")
             case "$cmp" in
                 lt)
-                    echo "[UPGRADE] 检测到新版本，升级 nginx-site: v${installed_ver} -> v${target_ver}"
+                    printf '%s\n' "${GREEN}[UPGRADE]${NC} 检测到新版本，升级 nginx-site: ${YELLOW}v${installed_ver}${NC} -> ${GREEN}${BOLD}v${target_ver}${NC}"
                     action_label="升级"
                     ;;
                 eq)
-                    echo "[REINSTALL] 当前已安装相同版本 nginx-site v${installed_ver}，将覆盖重装"
+                    printf '%s\n' "${YELLOW}[REINSTALL]${NC} 当前已安装相同版本 nginx-site v${installed_ver}，将覆盖重装"
                     action_label="重装"
                     ;;
                 gt)
-                    echo "[WARN] 当前已安装版本 (v${installed_ver}) 高于目标版本 (v${target_ver})"
+                    log_warn "当前已安装版本 (v${installed_ver}) 高于目标版本 (v${target_ver})"
                     if [[ $AUTO_YES -eq 0 ]]; then
                         local confirm_downgrade=""
                         prompt_read "是否仍要降级覆盖安装? [y/N]: " confirm_downgrade
                         if [[ ! "${confirm_downgrade:-N}" =~ ^[Yy]$ ]]; then
-                            echo "[SKIP] 已取消降级安装。"
+                            log_skip "已取消降级安装。"
                             return 0
                         fi
                     fi
@@ -321,13 +341,13 @@ install_or_upgrade_nginx_site() {
 
     local verified_ver=""
     verified_ver=$("$target_bin" --version 2>/dev/null || echo "nginx-site.sh v${target_ver}")
-    echo "[OK] nginx-site ${action_label}完成: ${verified_ver}"
-    echo "     命令路径: ${target_bin} (兼容软链: ${target_link})"
+    log_ok "nginx-site ${action_label}完成: ${BOLD}${verified_ver}${NC}"
+    printf '%s\n' "     命令路径: ${CYAN}${target_bin}${NC} ${DIM}(兼容软链: ${target_link})${NC}"
 }
 
-echo "========================================================"
-echo "         vpstools 安装与升级工具 (v${VERSION})"
-echo "========================================================"
+printf '%s\n' "${CYAN}========================================================${NC}"
+printf '%s\n' "${BOLD}${CYAN}         vpstools 安装与升级工具 (v${VERSION})${NC}"
+printf '%s\n' "${CYAN}========================================================${NC}"
 
 if [[ $DO_UNINSTALL -eq 1 ]]; then
     do_uninstall
@@ -338,7 +358,7 @@ if [[ $SKIP_INIT -eq 0 ]]; then
     if [[ $INIT_ONLY -eq 1 || ! -f "$ACME_ENV_FILE" ]]; then
         run_nginx_init
     else
-        echo "[INFO] 检测到已完成初始化 (${ACME_ENV_FILE})"
+        log_info "检测到已完成初始化 (${ACME_ENV_FILE})"
         if [[ $AUTO_YES -eq 1 ]]; then
             run_nginx_init
         else
@@ -347,24 +367,24 @@ if [[ $SKIP_INIT -eq 0 ]]; then
             if [[ "${run_init_ans:-Y}" =~ ^[Yy]$ ]]; then
                 run_nginx_init
             else
-                echo "[SKIP] 跳过 nginx-init.sh，继续安装/升级 nginx-site。"
+                log_skip "跳过 nginx-init.sh，继续安装/升级 nginx-site。"
             fi
         fi
     fi
 else
-    echo "[SKIP] 已指定 --skip-init，跳过 nginx-init.sh。"
+    log_skip "已指定 --skip-init，跳过 nginx-init.sh。"
 fi
 
 if [[ $INIT_ONLY -eq 0 ]]; then
     install_or_upgrade_nginx_site
 fi
 
-echo "========================================================"
-echo "全部操作完成！"
+printf '%s\n' "${GREEN}========================================================${NC}"
+printf '%s\n' "${BOLD}${GREEN}全部操作完成！${NC}"
 if [[ $INIT_ONLY -eq 0 ]]; then
-    echo "直接运行以下命令进入站点管理面板或查看帮助："
-    echo "  nginx-site              # 交互式管理菜单"
-    echo "  nginx-site --version    # 查看当前版本"
-    echo "  nginx-site --help       # 查看命令行用法"
+    printf '%s\n' "直接运行以下命令进入站点管理面板或查看帮助："
+    printf '%s\n' "  ${CYAN}nginx-site${NC}              ${DIM}# 交互式管理菜单${NC}"
+    printf '%s\n' "  ${CYAN}nginx-site --version${NC}    ${DIM}# 查看当前版本${NC}"
+    printf '%s\n' "  ${CYAN}nginx-site --help${NC}       ${DIM}# 查看命令行用法${NC}"
 fi
-echo "========================================================"
+printf '%s\n' "${GREEN}========================================================${NC}"

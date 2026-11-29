@@ -1,7 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.0.0"
+readonly VERSION="1.1.0"
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    RED=$'\033[0;31m'
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[0;33m'
+    BLUE=$'\033[0;34m'
+    CYAN=$'\033[0;36m'
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    NC=$'\033[0m'
+else
+    RED='' GREEN='' YELLOW='' BLUE='' CYAN='' BOLD='' DIM='' NC=''
+fi
+
+log_info()  { printf '%s\n' "${BLUE}[INFO]${NC} $*"; }
+log_ok()    { printf '%s\n' "${GREEN}[OK]${NC} $*"; }
+log_warn()  { printf '%s\n' "${YELLOW}[WARN]${NC} $*"; }
+log_error() { printf '%s\n' "${RED}[ERROR]${NC} $*" >&2; }
+log_step()  { printf '%s\n' "${BOLD}${CYAN}$*${NC}"; }
+log_skip()  { printf '%s\n' "${DIM}[SKIP] $*${NC}"; }
 
 usage() {
     cat << EOF
@@ -26,7 +46,7 @@ while [[ $# -gt 0 ]]; do
             exit 0
             ;;
         *)
-            echo "[ERROR] 未知参数: $1"
+            log_error "未知参数: $1"
             usage
             exit 1
             ;;
@@ -34,7 +54,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ $EUID -ne 0 ]]; then
-    echo "[ERROR] 请使用 root 权限运行此脚本"
+    log_error "请使用 root 权限运行此脚本"
     exit 1
 fi
 
@@ -60,12 +80,12 @@ ensure_dir() {
     local owner="${3:-root:root}"
 
     if [[ ! -d "$dir" ]]; then
-        echo "[CREATE] 创建目录: $dir"
+        printf '%s\n' "${GREEN}[CREATE]${NC} 创建目录: $dir"
         mkdir -p "$dir"
         chmod "$mode" "$dir"
         chown "$owner" "$dir"
     else
-        echo "[OK] 目录已存在: $dir"
+        log_ok "目录已存在: $dir"
     fi
 }
 
@@ -75,28 +95,28 @@ ensure_file() {
     local content="$3"
 
     if [[ -f "$filepath" && ! "$OVERWRITE_EXISTING" =~ ^[Yy]$ ]]; then
-        echo "[SKIP] 文件已存在，跳过写入: $filepath"
+        log_skip "文件已存在，跳过写入: $filepath"
         return 0
     fi
 
     if [[ -f "$filepath" ]]; then
-        echo "[UPDATE] 覆盖更新文件: $filepath"
+        printf '%s\n' "${YELLOW}[UPDATE]${NC} 覆盖更新文件: $filepath"
     else
-        echo "[CREATE] 创建文件: $filepath"
+        printf '%s\n' "${GREEN}[CREATE]${NC} 创建文件: $filepath"
     fi
 
     printf "%s\n" "$content" > "$filepath"
     chmod "$mode" "$filepath"
 }
 
-echo "========================================================"
-echo "  Nginx + Certbot 全局初始化与安全性能基线 (v${VERSION})"
-echo "========================================================"
+printf '%s\n' "${CYAN}========================================================${NC}"
+printf '%s\n' "${BOLD}${CYAN}  Nginx + Certbot 全局初始化与安全性能基线 (v${VERSION})${NC}"
+printf '%s\n' "${CYAN}========================================================${NC}"
 
 OLD_EMAIL=""
 OLD_CF_TOKEN=""
 if [[ -f "$ACME_ENV_FILE" ]]; then
-    echo "[INFO] 检测到已存在凭据文件: $ACME_ENV_FILE"
+    log_info "检测到已存在凭据文件: $ACME_ENV_FILE"
     # shellcheck source=/dev/null
     source "$ACME_ENV_FILE"
     OLD_EMAIL="${ACME_EMAIL:-}"
@@ -106,7 +126,7 @@ fi
 read -rp "1. 请输入 Let's Encrypt 通知邮箱 [${OLD_EMAIL}]: " INPUT_EMAIL
 ACME_EMAIL="${INPUT_EMAIL:-$OLD_EMAIL}"
 if [[ -z "$ACME_EMAIL" ]]; then
-    echo "[ERROR] 邮箱不能为空"
+    log_error "邮箱不能为空"
     exit 1
 fi
 
@@ -121,7 +141,7 @@ if [[ -f "/etc/nginx/conf.d/00-global-proxy-ssl.conf" || -f "/etc/nginx/snippets
     OVERWRITE_EXISTING="${OVERWRITE_EXISTING:-Y}"
 fi
 
-echo ">>> [1/5] 检测 Nginx 与 Certbot 安装状态..."
+log_step ">>> [1/5] 检测 Nginx 与 Certbot 安装状态..."
 MISSING_PKGS=()
 command -v nginx >/dev/null 2>&1   || MISSING_PKGS+=("nginx")
 command -v certbot >/dev/null 2>&1 || MISSING_PKGS+=("certbot")
@@ -133,15 +153,15 @@ if [[ -n "$CF_API_TOKEN" ]] && ! is_pkg_installed "python3-certbot-dns-cloudflar
 fi
 
 if [[ ${#MISSING_PKGS[@]} -gt 0 ]]; then
-    echo "[INSTALL] 正在通过 APT 安装缺失组件: ${MISSING_PKGS[*]}"
+    printf '%s\n' "${GREEN}[INSTALL]${NC} 正在通过 APT 安装缺失组件: ${BOLD}${MISSING_PKGS[*]}${NC}"
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
     apt-get install -y --no-install-recommends "${MISSING_PKGS[@]}"
 else
-    echo "[OK] 所有必需软件包均已就绪，跳过 apt 安装。"
+    log_ok "所有必需软件包均已就绪，跳过 apt 安装。"
 fi
 
-echo ">>> [2/5] 初始化目录结构与全局性能/安全/限流模板..."
+log_step ">>> [2/5] 初始化目录结构与全局性能/安全/限流模板..."
 ensure_dir "/etc/nginx" "755"
 ensure_dir "/etc/nginx/conf.d" "755"
 ensure_dir "/etc/nginx/snippets" "755"
@@ -173,10 +193,10 @@ fi
 
 if openssl list -tls-groups 2>/dev/null | grep -q "X25519MLKEM768"; then
     ECDH_CURVES="X25519MLKEM768:X25519:prime256v1:secp384r1"
-    echo "[OK] 检测到 OpenSSL 支持后量子密码学，已启用 X25519MLKEM768 混合密钥交换"
+    log_ok "检测到 OpenSSL 支持后量子密码学，已启用 X25519MLKEM768 混合密钥交换"
 else
     ECDH_CURVES="X25519:prime256v1:secp384r1"
-    echo "[INFO] 当前 OpenSSL 不支持 X25519MLKEM768，已使用标准高性能椭圆曲线: ${ECDH_CURVES}"
+    log_info "当前 OpenSSL 不支持 X25519MLKEM768，已使用标准高性能椭圆曲线: ${ECDH_CURVES}"
 fi
 
 # 1. 全局 HTTP 块优化与限流共享内存池定义
@@ -282,7 +302,7 @@ proxy_connect_timeout    60s;
 proxy_send_timeout       3600s;
 proxy_read_timeout       3600s;'
 
-echo ">>> [3/5] 配置默认站点防扫描策略..."
+log_step ">>> [3/5] 配置默认站点防扫描策略..."
 if [[ "$ENABLE_ANTI_SCAN" =~ ^[Yy]$ ]]; then
     [[ -e /etc/nginx/sites-enabled/default || -L /etc/nginx/sites-enabled/default ]] && rm -f /etc/nginx/sites-enabled/default
     ensure_file "/etc/nginx/conf.d/00-default-reject.conf" "644" 'server {
@@ -302,7 +322,7 @@ else
     [[ -f /etc/nginx/conf.d/00-default-reject.conf ]] && rm -f /etc/nginx/conf.d/00-default-reject.conf
 fi
 
-echo ">>> [4/5] 检测并配置 Cloudflare Origin Pull CA 证书与回源 IP 库..."
+log_step ">>> [4/5] 检测并配置 Cloudflare Origin Pull CA 证书与回源 IP 库..."
 CF_CA_FILE="${SSL_BASE_DIR}/cloudflare-origin-pull-ca.pem"
 if [[ ! -f "$CF_CA_FILE" ]]; then
     curl -fsSL https://developers.cloudflare.com/ssl/static/authenticated_origin_pull_ca.pem -o "$CF_CA_FILE"
@@ -337,7 +357,7 @@ nginx -t >/dev/null 2>&1 && systemctl reload nginx || true'
 ensure_dir "/etc/cron.weekly" "755"
 [[ ! -L "/etc/cron.weekly/update-cf-ips" ]] && ln -sf /usr/local/bin/update-cf-ips.sh /etc/cron.weekly/update-cf-ips
 
-echo ">>> [5/5] 检测并配置证书自动同步钩子..."
+log_step ">>> [5/5] 检测并配置证书自动同步钩子..."
 ensure_dir "/etc/letsencrypt/renewal-hooks/deploy" "755"
 ensure_file "/etc/letsencrypt/renewal-hooks/deploy/00-sync-nginx-ssl.sh" "755" '#!/usr/bin/env bash
 set -euo pipefail
@@ -357,6 +377,6 @@ nginx -t
 systemctl enable --now nginx
 systemctl enable --now certbot.timer
 
-echo "========================================================"
-echo "初始化完成！已预置 req_normal (20r/s) 与 req_strict (5r/s) 限流池。"
-echo "========================================================"
+printf '%s\n' "${GREEN}========================================================${NC}"
+printf '%s\n' "${BOLD}${GREEN}初始化完成！${NC}已预置 ${CYAN}req_normal (20r/s)${NC} 与 ${CYAN}req_strict (5r/s)${NC} 限流池。"
+printf '%s\n' "${GREEN}========================================================${NC}"

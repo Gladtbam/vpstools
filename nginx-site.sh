@@ -1,7 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.0.0"
+readonly VERSION="1.1.0"
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+    RED=$'\033[0;31m'
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[0;33m'
+    BLUE=$'\033[0;34m'
+    CYAN=$'\033[0;36m'
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    NC=$'\033[0m'
+else
+    RED='' GREEN='' YELLOW='' BLUE='' CYAN='' BOLD='' DIM='' NC=''
+fi
+
+log_info()  { printf '%s\n' "${BLUE}[INFO]${NC} $*"; }
+log_ok()    { printf '%s\n' "${GREEN}[OK]${NC} $*"; }
+log_warn()  { printf '%s\n' "${YELLOW}[WARN]${NC} $*"; }
+log_error() { printf '%s\n' "${RED}[ERROR]${NC} $*" >&2; }
+log_step()  { printf '%s\n' "${BOLD}${CYAN}$*${NC}"; }
+log_clean() { printf '%s\n' "${YELLOW}[CLEAN]${NC} $*"; }
 
 SSL_BASE_DIR="/etc/nginx/ssl"
 ACME_ENV_FILE="${SSL_BASE_DIR}/.acme.env"
@@ -51,19 +71,19 @@ if [[ $# -gt 0 ]]; then
 fi
 
 if [[ $EUID -ne 0 ]]; then
-    echo "[ERROR] 请使用 root 权限运行此脚本"
+    log_error "请使用 root 权限运行此脚本"
     exit 1
 fi
 
 for bin in nginx certbot; do
     if ! command -v "$bin" >/dev/null 2>&1; then
-        echo "[ERROR] 未检测到 ${bin}，请先运行 nginx-init.sh 完成安装与初始化"
+        log_error "未检测到 ${bin}，请先运行 nginx-init.sh 完成安装与初始化"
         exit 1
     fi
 done
 
 if [[ ! -d "$SSL_BASE_DIR" || ! -f "$ACME_ENV_FILE" ]]; then
-    echo "[ERROR] 未检测到初始化配置 ${ACME_ENV_FILE}，请先运行 nginx-init.sh"
+    log_error "未检测到初始化配置 ${ACME_ENV_FILE}，请先运行 nginx-init.sh"
     exit 1
 fi
 
@@ -99,16 +119,20 @@ select_site_interactive() {
     done
 
     if [[ ${#candidates[@]} -eq 0 ]]; then
-        echo "[INFO] 当前没有符合条件 (${filter}) 的站点。"
+        log_info "当前没有符合条件 (${filter}) 的站点。"
         return 1
     fi
 
-    echo "----------------------------------------------------------------------------------------"
-    echo "${prompt_title}:"
+    printf '%s\n' "${DIM}----------------------------------------------------------------------------------------${NC}"
+    printf '%s\n' "${BOLD}${CYAN}${prompt_title}:${NC}"
     local i=1
     for d in "${candidates[@]}"; do
         local st="DISABLED"
-        [[ -L "${SITES_ENAB}/${d}.conf" ]] && st="ENABLED"
+        local st_color="$YELLOW"
+        if [[ -L "${SITES_ENAB}/${d}.conf" ]]; then
+            st="ENABLED"
+            st_color="$GREEN"
+        fi
         local f="${SITES_AVAIL}/${d}.conf"
         local backend
         backend=$(grep -oE 'Backend: [^ ]+' "$f" | cut -d' ' -f2 || echo "custom")
@@ -118,24 +142,24 @@ select_site_interactive() {
         cf_mode=$(grep -oE 'CF-Mode: [0-9]+' "$f" | cut -d' ' -f2 || echo "0")
         local rl_mode
         rl_mode=$(grep -oE 'RateLimit: [0-9]+' "$f" | cut -d' ' -f2 || echo "0")
-        printf "  [%d] %-22s (%-8s | %s | Prof:%-6s | CF:%s | RL:%s)\n" \
-            "$i" "$d" "$st" "$backend" "$profile" "$cf_mode" "$rl_mode"
+        printf "  %s[%d]%s %-22s (%s%-8s%s | %s | Prof:%-6s | CF:%s | RL:%s)\n" \
+            "$CYAN" "$i" "$NC" "$d" "$st_color" "$st" "$NC" "$backend" "$profile" "$cf_mode" "$rl_mode"
         ((i++))
     done
-    echo "  [0] 取消并返回"
-    echo "----------------------------------------------------------------------------------------"
+    printf '%s\n' "  ${DIM}[0] 取消并返回${NC}"
+    printf '%s\n' "${DIM}----------------------------------------------------------------------------------------${NC}"
 
     while true; do
         read -rp "请输入编号 [0-$((i-1))]: " idx
         idx="${idx:-0}"
         if [[ "$idx" == "0" ]]; then
-            echo "已取消操作。"
+            log_info "已取消操作。"
             return 1
         elif [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx < i )); then
             SELECTED_DOMAIN="${candidates[$((idx-1))]}"
             return 0
         else
-            echo "[WARN] 输入无效，请输入 0 到 $((i-1)) 之间的数字。"
+            log_warn "输入无效，请输入 0 到 $((i-1)) 之间的数字。"
         fi
     done
 }
@@ -146,7 +170,7 @@ sync_cert_to_nginx_ssl() {
     local target_dir="${SSL_BASE_DIR}/${cert_name}"
 
     if [[ ! -f "${src_dir}/fullchain.pem" || ! -f "${src_dir}/privkey.pem" ]]; then
-        echo "[ERROR] 源证书文件不存在: ${src_dir}"
+        log_error "源证书文件不存在: ${src_dir}"
         return 1
     fi
 
@@ -178,31 +202,31 @@ render_vhost_conf() {
     if [[ "$proxy_profile" == "stream" ]]; then
         proxy_snippet="/etc/nginx/snippets/stream-proxy.conf"
     elif [[ "$proxy_profile" != "std" ]]; then
-        echo "[ERROR] 不支持的代理模式: ${proxy_profile} (仅支持 std 或 stream)"
+        log_error "不支持的代理模式: ${proxy_profile} (仅支持 std 或 stream)"
         return 1
     fi
 
     local rl_block=""
     if [[ "$rate_limit" == "1" ]]; then
         if [[ ! -f "/etc/nginx/snippets/ratelimit-normal.conf" ]]; then
-            echo "[ERROR] 缺少 /etc/nginx/snippets/ratelimit-normal.conf，请先运行 nginx-init.sh 更新全局配置"
+            log_error "缺少 /etc/nginx/snippets/ratelimit-normal.conf，请先运行 nginx-init.sh 更新全局配置"
             return 1
         fi
         rl_block=$'        include /etc/nginx/snippets/ratelimit-normal.conf;'
     elif [[ "$rate_limit" == "2" ]]; then
         if [[ ! -f "/etc/nginx/snippets/ratelimit-strict.conf" ]]; then
-            echo "[ERROR] 缺少 /etc/nginx/snippets/ratelimit-strict.conf，请先运行 nginx-init.sh 更新全局配置"
+            log_error "缺少 /etc/nginx/snippets/ratelimit-strict.conf，请先运行 nginx-init.sh 更新全局配置"
             return 1
         fi
         rl_block=$'        include /etc/nginx/snippets/ratelimit-strict.conf;'
     elif [[ "$rate_limit" != "0" ]]; then
-        echo "[ERROR] 不支持的限流等级: ${rate_limit} (仅支持 0, 1, 2)"
+        log_error "不支持的限流等级: ${rate_limit} (仅支持 0, 1, 2)"
         return 1
     fi
 
     for snippet in "/etc/nginx/snippets/modern-ssl.conf" "$proxy_snippet"; do
         if [[ ! -f "$snippet" ]]; then
-            echo "[ERROR] 缺少基础模板文件 ${snippet}，请先运行 nginx-init.sh"
+            log_error "缺少基础模板文件 ${snippet}，请先运行 nginx-init.sh"
             return 1
         fi
     done
@@ -224,12 +248,12 @@ render_vhost_conf() {
         cf_protection_block=$'    # 仅允许 Cloudflare 回源 IP 访问\n    if ($is_cloudflare_node = 0) {\n        return 444;\n    }'
     elif [[ "$cf_only" == "2" ]]; then
         if [[ ! -f "/etc/nginx/snippets/cloudflare-mtls.conf" ]]; then
-            echo "[ERROR] 缺少 /etc/nginx/snippets/cloudflare-mtls.conf，请先运行 nginx-init.sh"
+            log_error "缺少 /etc/nginx/snippets/cloudflare-mtls.conf，请先运行 nginx-init.sh"
             return 1
         fi
         cf_protection_block=$'    # 仅允许 Cloudflare 回源 IP 访问 + mTLS 双向认证\n    include /etc/nginx/snippets/cloudflare-mtls.conf;\n    if ($is_cloudflare_node = 0) {\n        return 444;\n    }'
     elif [[ "$cf_only" != "0" ]]; then
-        echo "[ERROR] 不支持的 CF 防护等级: ${cf_only} (仅支持 0, 1, 2)"
+        log_error "不支持的 CF 防护等级: ${cf_only} (仅支持 0, 1, 2)"
         return 1
     fi
 
@@ -314,18 +338,18 @@ cmd_add() {
     [[ -z "$domain" ]] && is_interactive=1
 
     if [[ -z "$domain" ]]; then
-        echo "--------------------------------------------------------"
+        printf '%s\n' "${DIM}--------------------------------------------------------${NC}"
         read -rp "1. 请输入站点主域名 (例如 example.com 或 sub.example.com): " domain
-        [[ -z "$domain" ]] && { echo "[ERROR] 主域名不能为空"; return 1; }
+        [[ -z "$domain" ]] && { log_error "主域名不能为空"; return 1; }
     fi
 
     local vhost_avail="${SITES_AVAIL}/${domain}.conf"
     local vhost_enab="${SITES_ENAB}/${domain}.conf"
 
     if [[ -f "$vhost_avail" ]]; then
-        read -rp "[WARN] 站点配置文件 ${vhost_avail} 已存在，是否覆盖? (若仅需调整参数建议使用 edit) [y/N]: " overwrite_vhost
+        read -rp "${YELLOW}[WARN]${NC} 站点配置文件 ${vhost_avail} 已存在，是否覆盖? (若仅需调整参数建议使用 edit) [y/N]: " overwrite_vhost
         if [[ ! "${overwrite_vhost:-N}" =~ ^[Yy]$ ]]; then
-            echo "已取消操作。"
+            log_info "已取消操作。"
             return 0
         fi
     fi
@@ -347,12 +371,12 @@ cmd_add() {
     local parent_domain="${domain#*.}"
 
     if [[ -f "${SSL_BASE_DIR}/${domain}/fullchain.pem" && -f "${SSL_BASE_DIR}/${domain}/privkey.pem" ]]; then
-        read -rp "4. [检测] 发现已存在 ${SSL_BASE_DIR}/${domain}/ 证书，是否直接复用? [Y/n]: " reuse_self
+        read -rp "4. ${GREEN}[检测]${NC} 发现已存在 ${SSL_BASE_DIR}/${domain}/ 证书，是否直接复用? [Y/n]: " reuse_self
         if [[ "${reuse_self:-Y}" =~ ^[Yy]$ ]]; then
             need_issue="N"
         fi
     elif [[ "$parent_domain" != "$domain" && -f "${SSL_BASE_DIR}/${parent_domain}/fullchain.pem" ]]; then
-        read -rp "4. [检测] 发现父域名证书 ${SSL_BASE_DIR}/${parent_domain}/，是否直接复用该泛域名证书? [Y/n]: " reuse_parent
+        read -rp "4. ${GREEN}[检测]${NC} 发现父域名证书 ${SSL_BASE_DIR}/${parent_domain}/，是否直接复用该泛域名证书? [Y/n]: " reuse_parent
         if [[ "${reuse_parent:-Y}" =~ ^[Yy]$ ]]; then
             cert_dir_name="$parent_domain"
             need_issue="N"
@@ -360,9 +384,9 @@ cmd_add() {
     fi
 
     if [[ "$need_issue" == "Y" && -z "$mode" ]]; then
-        echo "4. 请选择证书签发验证方式:"
-        echo "   [1] dns-cf : 使用已保存的 Cloudflare Token 验证 (支持泛域名/无需开放80端口)"
-        echo "   [2] http   : 使用 Webroot HTTP-01 验证 (需域名已解析到本机且开放80端口)"
+        printf '%s\n' "${BOLD}4. 请选择证书签发验证方式:${NC}"
+        printf '%s\n' "   ${CYAN}[1]${NC} dns-cf : 使用已保存的 Cloudflare Token 验证 (支持泛域名/无需开放80端口)"
+        printf '%s\n' "   ${CYAN}[2]${NC} http   : 使用 Webroot HTTP-01 验证 (需域名已解析到本机且开放80端口)"
         local def_m="1"
         [[ -z "${CF_API_TOKEN:-}" ]] && def_m="2"
         read -rp "   请选择 [1-2, 默认 ${def_m}]: " m_choice
@@ -371,28 +395,28 @@ cmd_add() {
     fi
 
     if [[ -z "$cf_only" ]]; then
-        echo "5. 请选择源站访问防护策略:"
-        echo "   [0] 不限制，允许任何客户端直连 (默认)"
-        echo "   [1] 仅允许 Cloudflare 节点 IP 回源访问"
-        echo "   [2] 仅允许 Cloudflare 节点 IP 回源 + 开启 mTLS (Authenticated Origin Pulls)"
+        printf '%s\n' "${BOLD}5. 请选择源站访问防护策略:${NC}"
+        printf '%s\n' "   ${CYAN}[0]${NC} 不限制，允许任何客户端直连 (默认)"
+        printf '%s\n' "   ${CYAN}[1]${NC} 仅允许 Cloudflare 节点 IP 回源访问"
+        printf '%s\n' "   ${CYAN}[2]${NC} 仅允许 Cloudflare 节点 IP 回源 + 开启 mTLS (Authenticated Origin Pulls)"
         read -rp "   请选择 [0-2, 默认 0]: " cf_only
         cf_only="${cf_only:-0}"
     fi
 
     if [[ -z "$proxy_profile" ]]; then
-        echo "6. 请选择反向代理工作模式:"
-        echo "   [1] std    : 标准 Web / API 模式 (开启缓冲池、100M 请求体限制，默认)"
-        echo "   [2] stream : 流媒体 / SSE 无缓冲模式 (适合音视频/大文件/AI流，关闭缓冲与体积限制)"
+        printf '%s\n' "${BOLD}6. 请选择反向代理工作模式:${NC}"
+        printf '%s\n' "   ${CYAN}[1]${NC} std    : 标准 Web / API 模式 (开启缓冲池、100M 请求体限制，默认)"
+        printf '%s\n' "   ${CYAN}[2]${NC} stream : 流媒体 / SSE 无缓冲模式 (适合音视频/大文件/AI流，关闭缓冲与体积限制)"
         read -rp "   请选择 [1-2, 默认 1]: " p_choice
         p_choice="${p_choice:-1}"
         [[ "$p_choice" == "2" ]] && proxy_profile="stream" || proxy_profile="std"
     fi
 
     if [[ -z "$rate_limit" ]]; then
-        echo "7. 请选择单 IP 请求速率限制策略 (防御 CC 与恶意爬虫):"
-        echo "   [0] 不限制 (默认)"
-        echo "   [1] 宽松防刷 (normal: 平均 20r/s, 允许突发 50, 最大 60 并发连接)"
-        echo "   [2] 严格保护 (strict: 平均 5r/s,  允许突发 15, 最大 20 并发连接)"
+        printf '%s\n' "${BOLD}7. 请选择单 IP 请求速率限制策略 (防御 CC 与恶意爬虫):${NC}"
+        printf '%s\n' "   ${CYAN}[0]${NC} 不限制 (默认)"
+        printf '%s\n' "   ${CYAN}[1]${NC} 宽松防刷 (normal: 平均 20r/s, 允许突发 50, 最大 60 并发连接)"
+        printf '%s\n' "   ${CYAN}[2]${NC} 严格保护 (strict: 平均 5r/s,  允许突发 15, 最大 20 并发连接)"
         read -rp "   请选择 [0-2, 默认 0]: " rate_limit
         rate_limit="${rate_limit:-0}"
     fi
@@ -411,7 +435,7 @@ cmd_add() {
     fi
 
     if [[ "$need_issue" == "Y" ]]; then
-        echo ">>> [1/3] 正在通过 Certbot 申请证书 (${mode} 模式)..."
+        log_step ">>> [1/3] 正在通过 Certbot 申请证书 (${mode} 模式)..."
         if [[ "$mode" == "http" ]]; then
             if [[ ! -d "$WEBROOT" ]]; then
                 mkdir -p "$WEBROOT"
@@ -444,11 +468,11 @@ EOF
 
         elif [[ "$mode" == "dns-cf" ]]; then
             if [[ ! -f "$CF_CRED_FILE" ]]; then
-                echo "[ERROR] 未找到 Cloudflare Token 配置文件 ${CF_CRED_FILE}，请先运行 nginx-init.sh"
+                log_error "未找到 Cloudflare Token 配置文件 ${CF_CRED_FILE}，请先运行 nginx-init.sh"
                 return 1
             fi
             if ! dpkg-query -W -f='${Status}' python3-certbot-dns-cloudflare 2>/dev/null | grep -q "install ok installed"; then
-                echo "[ERROR] 未安装 python3-certbot-dns-cloudflare 插件，请先运行 nginx-init.sh"
+                log_error "未安装 python3-certbot-dns-cloudflare 插件，请先运行 nginx-init.sh"
                 return 1
             fi
 
@@ -461,18 +485,18 @@ EOF
                 --key-type ecdsa \
                 --non-interactive --agree-tos --keep-until-expiring --expand
         else
-            echo "[ERROR] 不支持的验证模式: $mode"
+            log_error "不支持的验证模式: $mode"
             return 1
         fi
 
-        echo ">>> [2/3] 同步证书至 ${SSL_BASE_DIR}/${domain}/ ..."
+        log_step ">>> [2/3] 同步证书至 ${SSL_BASE_DIR}/${domain}/ ..."
         sync_cert_to_nginx_ssl "$domain"
     else
-        echo ">>> [1/3] 复用已有证书: ${SSL_BASE_DIR}/${cert_dir_name}/"
-        echo ">>> [2/3] 跳过证书签发与同步步骤。"
+        log_step ">>> [1/3] 复用已有证书: ${SSL_BASE_DIR}/${cert_dir_name}/"
+        log_step ">>> [2/3] 跳过证书签发与同步步骤。"
     fi
 
-    echo ">>> [3/3] 生成并启用 Nginx 站点配置..."
+    log_step ">>> [3/3] 生成并启用 Nginx 站点配置..."
     render_vhost_conf "$domain" "$nginx_server_names" "$backend" "$cf_only" "$proxy_profile" "$rate_limit" "$cert_dir_name"
 
     if [[ ! -L "$vhost_enab" ]]; then
@@ -480,15 +504,15 @@ EOF
     fi
     nginx -t && systemctl reload nginx
 
-    echo "========================================================"
-    echo "站点 [${domain}] 配置并启用成功！"
-    echo "配置文件 : ${vhost_avail}"
-    echo "后端地址 : ${backend}"
-    echo "代理模式 : ${proxy_profile}"
-    echo "CF 防护  : Mode ${cf_only}"
-    echo "限流等级 : Level ${rate_limit}"
-    echo "证书路径 : ${SSL_BASE_DIR}/${cert_dir_name}/fullchain.pem"
-    echo "========================================================"
+    printf '%s\n' "${GREEN}========================================================${NC}"
+    printf '%s\n' "${BOLD}${GREEN}站点 [${domain}] 配置并启用成功！${NC}"
+    printf '%s\n' "配置文件 : ${CYAN}${vhost_avail}${NC}"
+    printf '%s\n' "后端地址 : ${backend}"
+    printf '%s\n' "代理模式 : ${proxy_profile}"
+    printf '%s\n' "CF 防护  : Mode ${cf_only}"
+    printf '%s\n' "限流等级 : Level ${rate_limit}"
+    printf '%s\n' "证书路径 : ${SSL_BASE_DIR}/${cert_dir_name}/fullchain.pem"
+    printf '%s\n' "${GREEN}========================================================${NC}"
 }
 
 # ==============================================================================
@@ -530,7 +554,7 @@ cmd_edit() {
 
     local vhost_avail="${SITES_AVAIL}/${domain}.conf"
     if [[ ! -f "$vhost_avail" ]]; then
-        echo "[ERROR] 站点配置文件不存在: ${vhost_avail}"
+        log_error "站点配置文件不存在: ${vhost_avail}"
         return 1
     fi
 
@@ -555,28 +579,28 @@ cmd_edit() {
     fi
 
     if [[ $is_interactive -eq 1 ]]; then
-        echo "--------------------------------------------------------"
-        echo "正在修改站点: [${domain}]"
-        echo "关联域名列表: ${cur_server_names}"
-        echo "当前证书目录: ${SSL_BASE_DIR}/${cur_cert_dir_name}/"
-        echo "(提示: 直接按回车键将保持对应项的当前值不变)"
-        echo "--------------------------------------------------------"
+        printf '%s\n' "${DIM}--------------------------------------------------------${NC}"
+        printf '%s\n' "${BOLD}正在修改站点:${NC} ${CYAN}[${domain}]${NC}"
+        printf '%s\n' "关联域名列表: ${cur_server_names}"
+        printf '%s\n' "当前证书目录: ${SSL_BASE_DIR}/${cur_cert_dir_name}/"
+        printf '%s\n' "${DIM}(提示: 直接按回车键将保持对应项的当前值不变)${NC}"
+        printf '%s\n' "${DIM}--------------------------------------------------------${NC}"
 
         read -rp "1. 反向代理后端地址 [当前: ${cur_backend}]: " input_backend
         new_backend="${input_backend:-$cur_backend}"
 
         echo ""
-        echo "2. 源站访问防护策略 (当前: ${cur_cf_mode}):"
-        echo "   [0] 不限制，允许任何客户端直连"
-        echo "   [1] 仅允许 Cloudflare 节点 IP 回源访问"
-        echo "   [2] 仅允许 Cloudflare 节点 IP 回源 + 开启 mTLS (Authenticated Origin Pulls)"
+        printf '%s\n' "${BOLD}2. 源站访问防护策略 (当前: ${cur_cf_mode}):${NC}"
+        printf '%s\n' "   ${CYAN}[0]${NC} 不限制，允许任何客户端直连"
+        printf '%s\n' "   ${CYAN}[1]${NC} 仅允许 Cloudflare 节点 IP 回源访问"
+        printf '%s\n' "   ${CYAN}[2]${NC} 仅允许 Cloudflare 节点 IP 回源 + 开启 mTLS (Authenticated Origin Pulls)"
         read -rp "   请选择 [0-2, 默认保持 ${cur_cf_mode}]: " input_cf
         new_cf_only="${input_cf:-$cur_cf_mode}"
 
         echo ""
-        echo "3. 反向代理工作模式 (当前: ${cur_profile}):"
-        echo "   [1] std    : 标准 Web / API 缓冲模式 (8k 缓冲池 + 100M 请求体限制)"
-        echo "   [2] stream : 流媒体 / SSE 无缓冲模式 (关闭缓冲与体积限制 + 3600s 长连接)"
+        printf '%s\n' "${BOLD}3. 反向代理工作模式 (当前: ${cur_profile}):${NC}"
+        printf '%s\n' "   ${CYAN}[1]${NC} std    : 标准 Web / API 缓冲模式 (8k 缓冲池 + 100M 请求体限制)"
+        printf '%s\n' "   ${CYAN}[2]${NC} stream : 流媒体 / SSE 无缓冲模式 (关闭缓冲与体积限制 + 3600s 长连接)"
         read -rp "   请选择 [1-2 或 std/stream, 默认保持 ${cur_profile}]: " input_prof
         if [[ -z "$input_prof" ]]; then
             new_profile="$cur_profile"
@@ -585,15 +609,15 @@ cmd_edit() {
         elif [[ "$input_prof" == "2" || "$input_prof" == "stream" ]]; then
             new_profile="stream"
         else
-            echo "[ERROR] 无效的代理模式输入: ${input_prof}"
+            log_error "无效的代理模式输入: ${input_prof}"
             return 1
         fi
 
         echo ""
-        echo "4. 单 IP 请求速率限制策略 (当前: ${cur_ratelimit}):"
-        echo "   [0] 不限制"
-        echo "   [1] 宽松防刷 (normal: 平均 20r/s, 允许突发 50, 最大 60 并发连接)"
-        echo "   [2] 严格保护 (strict: 平均 5r/s,  允许突发 15, 最大 20 并发连接)"
+        printf '%s\n' "${BOLD}4. 单 IP 请求速率限制策略 (当前: ${cur_ratelimit}):${NC}"
+        printf '%s\n' "   ${CYAN}[0]${NC} 不限制"
+        printf '%s\n' "   ${CYAN}[1]${NC} 宽松防刷 (normal: 平均 20r/s, 允许突发 50, 最大 60 并发连接)"
+        printf '%s\n' "   ${CYAN}[2]${NC} 严格保护 (strict: 平均 5r/s,  允许突发 15, 最大 20 并发连接)"
         read -rp "   请选择 [0-2, 默认保持 ${cur_ratelimit}]: " input_rl
         new_ratelimit="${input_rl:-$cur_ratelimit}"
     else
@@ -608,7 +632,7 @@ cmd_edit() {
     fi
 
     if [[ "$new_backend" == "$cur_backend" && "$new_cf_only" == "$cur_cf_mode" && "$new_profile" == "$cur_profile" && "$new_ratelimit" == "$cur_ratelimit" ]]; then
-        echo "[INFO] 配置未发生任何改变，无需更新。"
+        log_info "配置未发生任何改变，无需更新。"
         return 0
     fi
 
@@ -619,15 +643,15 @@ cmd_edit() {
         if nginx -t; then
             systemctl reload nginx
             rm -f "$backup_file"
-            echo "========================================================"
-            echo "站点 [${domain}] 配置更新并重载成功！"
-            echo "  后端地址 : ${cur_backend}  -->  ${new_backend}"
-            echo "  CF 防护  : Mode ${cur_cf_mode}         -->  Mode ${new_cf_only}"
-            echo "  代理模式 : ${cur_profile}           -->  ${new_profile}"
-            echo "  限流等级 : Level ${cur_ratelimit}        -->  Level ${new_ratelimit}"
-            echo "========================================================"
+            printf '%s\n' "${GREEN}========================================================${NC}"
+            printf '%s\n' "${BOLD}${GREEN}站点 [${domain}] 配置更新并重载成功！${NC}"
+            printf '%s\n' "  后端地址 : ${DIM}${cur_backend}${NC}  ${CYAN}-->${NC}  ${BOLD}${new_backend}${NC}"
+            printf '%s\n' "  CF 防护  : ${DIM}Mode ${cur_cf_mode}${NC}         ${CYAN}-->${NC}  ${BOLD}Mode ${new_cf_only}${NC}"
+            printf '%s\n' "  代理模式 : ${DIM}${cur_profile}${NC}           ${CYAN}-->${NC}  ${BOLD}${new_profile}${NC}"
+            printf '%s\n' "  限流等级 : ${DIM}Level ${cur_ratelimit}${NC}        ${CYAN}-->${NC}  ${BOLD}Level ${new_ratelimit}${NC}"
+            printf '%s\n' "${GREEN}========================================================${NC}"
         else
-            echo "[ERROR] Nginx 配置语法测试失败，正在回滚至修改前配置..."
+            log_error "Nginx 配置语法测试失败，正在回滚至修改前配置..."
             mv -f "$backup_file" "$vhost_avail"
             return 1
         fi
@@ -645,11 +669,11 @@ cmd_enable() {
     fi
     local vhost_avail="${SITES_AVAIL}/${domain}.conf"
     local vhost_enab="${SITES_ENAB}/${domain}.conf"
-    [[ ! -f "$vhost_avail" ]] && { echo "[ERROR] 站点配置文件不存在: ${vhost_avail}"; return 1; }
-    [[ -L "$vhost_enab" ]] && { echo "[OK] 站点 [${domain}] 已处于启用状态。"; return 0; }
+    [[ ! -f "$vhost_avail" ]] && { log_error "站点配置文件不存在: ${vhost_avail}"; return 1; }
+    [[ -L "$vhost_enab" ]] && { log_ok "站点 [${domain}] 已处于启用状态。"; return 0; }
     ln -sf "$vhost_avail" "$vhost_enab"
     nginx -t && systemctl reload nginx
-    echo "[OK] 站点 [${domain}] 已成功启用。"
+    log_ok "站点 [${domain}] 已成功启用。"
 }
 
 cmd_disable() {
@@ -659,10 +683,10 @@ cmd_disable() {
         domain="$SELECTED_DOMAIN"
     fi
     local vhost_enab="${SITES_ENAB}/${domain}.conf"
-    [[ ! -L "$vhost_enab" && ! -f "$vhost_enab" ]] && { echo "[OK] 站点 [${domain}] 当前未启用。"; return 0; }
+    [[ ! -L "$vhost_enab" && ! -f "$vhost_enab" ]] && { log_ok "站点 [${domain}] 当前未启用。"; return 0; }
     rm -f "$vhost_enab"
     nginx -t && systemctl reload nginx
-    echo "[OK] 站点 [${domain}] 已禁用 (配置文件与证书仍保留)。"
+    log_ok "站点 [${domain}] 已禁用 (配置文件与证书仍保留)。"
 }
 
 cmd_remove() {
@@ -671,8 +695,8 @@ cmd_remove() {
         select_site_interactive "all" "请选择要【删除】的站点" || return 0
         domain="$SELECTED_DOMAIN"
     fi
-    read -rp "确认要删除站点 [${domain}] 的 Nginx 配置吗? [y/N]: " confirm_del
-    [[ ! "${confirm_del:-N}" =~ ^[Yy]$ ]] && { echo "已取消删除。"; return 0; }
+    read -rp "${YELLOW}确认要删除站点 [${domain}] 的 Nginx 配置吗? [y/N]: ${NC}" confirm_del
+    [[ ! "${confirm_del:-N}" =~ ^[Yy]$ ]] && { log_info "已取消删除。"; return 0; }
 
     local vhost_avail="${SITES_AVAIL}/${domain}.conf"
     local vhost_enab="${SITES_ENAB}/${domain}.conf"
@@ -680,34 +704,38 @@ cmd_remove() {
     if [[ -f "$vhost_avail" ]]; then
         rm -f "$vhost_avail"
         nginx -t && systemctl reload nginx
-        echo "[CLEAN] 站点 [${domain}] 的 Nginx 配置已删除。"
+        log_clean "站点 [${domain}] 的 Nginx 配置已删除。"
     fi
 
     if [[ -d "${SSL_BASE_DIR}/${domain}" || -d "/etc/letsencrypt/live/${domain}" ]]; then
-        read -rp "是否同时删除该域名专属的 SSL 证书及 ${SSL_BASE_DIR}/${domain} 目录? [y/N]: " del_cert
+        read -rp "${YELLOW}是否同时删除该域名专属的 SSL 证书及 ${SSL_BASE_DIR}/${domain} 目录? [y/N]: ${NC}" del_cert
         if [[ "${del_cert:-N}" =~ ^[Yy]$ ]]; then
             [[ -d "/etc/letsencrypt/live/${domain}" ]] && certbot delete --cert-name "$domain" --non-interactive || true
             [[ -d "${SSL_BASE_DIR}/${domain}" ]] && rm -rf "${SSL_BASE_DIR:?}/${domain}"
-            echo "[CLEAN] 证书目录 ${SSL_BASE_DIR}/${domain} 已清理。"
+            log_clean "证书目录 ${SSL_BASE_DIR}/${domain} 已清理。"
         fi
     fi
 }
 
 cmd_list() {
-    printf "\n%-24s %-9s %-22s %-7s %-8s %-11s %-28s\n" "DOMAIN" "STATUS" "BACKEND" "PROFILE" "CF-MODE" "RATELIMIT" "CERT_PATH"
-    echo "-----------------------------------------------------------------------------------------------------------------------------"
+    printf "\n%s%-24s %-9s %-22s %-7s %-8s %-11s %-28s%s\n" \
+        "${BOLD}${CYAN}" "DOMAIN" "STATUS" "BACKEND" "PROFILE" "CF-MODE" "RATELIMIT" "CERT_PATH" "$NC"
+    printf '%s\n' "${DIM}-----------------------------------------------------------------------------------------------------------------------------${NC}"
     shopt -s nullglob
     local files=("${SITES_AVAIL}"/*.conf)
     if [[ ${#files[@]} -eq 0 ]]; then
-        echo "(当前暂无已配置的站点)"
-        echo ""
+        printf '%s\n\n' "${DIM}(当前暂无已配置的站点)${NC}"
         return 0
     fi
     for f in "${files[@]}"; do
         local domain
         domain=$(basename "$f" .conf)
         local status="DISABLED"
-        [[ -L "${SITES_ENAB}/${domain}.conf" ]] && status="ENABLED"
+        local st_color="$YELLOW"
+        if [[ -L "${SITES_ENAB}/${domain}.conf" ]]; then
+            status="ENABLED"
+            st_color="$GREEN"
+        fi
 
         local backend
         backend=$(grep -oE 'Backend: [^ ]+' "$f" | cut -d' ' -f2 || echo "custom")
@@ -730,15 +758,20 @@ cmd_list() {
         local cert_dir
         cert_dir=$(dirname "${cert_line:-${SSL_BASE_DIR}/${domain}/fullchain.pem}")
         local cert_status="${cert_dir}/ (缺失)"
-        [[ -f "${cert_dir}/fullchain.pem" ]] && cert_status="${cert_dir}/"
+        local cert_color="$RED"
+        if [[ -f "${cert_dir}/fullchain.pem" ]]; then
+            cert_status="${cert_dir}/"
+            cert_color=""
+        fi
 
-        printf "%-24s %-9s %-22s %-7s %-8s %-11s %-28s\n" "$domain" "$status" "$backend" "$profile" "$cf_label" "$rl_label" "$cert_status"
+        printf "%-24s %s%-9s%s %-22s %-7s %-8s %-11s %s%-28s%s\n" \
+            "$domain" "$st_color" "$status" "$NC" "$backend" "$profile" "$cf_label" "$rl_label" "$cert_color" "$cert_status" "$NC"
     done
     echo ""
 }
 
 cmd_renew() {
-    echo ">>> 正在执行 Certbot 续期检测并同步至 ${SSL_BASE_DIR} ..."
+    log_step ">>> 正在执行 Certbot 续期检测并同步至 ${SSL_BASE_DIR} ..."
     certbot renew
     shopt -s nullglob
     for live_dir in /etc/letsencrypt/live/*; do
@@ -748,25 +781,25 @@ cmd_renew() {
         [[ -f "${live_dir}/fullchain.pem" ]] && sync_cert_to_nginx_ssl "$cname"
     done
     nginx -t && systemctl reload nginx
-    echo "[OK] 证书续期检测与同步完成。"
+    log_ok "证书续期检测与同步完成。"
 }
 
 interactive_menu() {
     while true; do
         echo ""
-        echo "========================================================"
-        echo "      Nginx 站点与 SSL 证书交互式管理面板 (v${VERSION})"
-        echo "========================================================"
-        echo "  [1] 查看所有站点状态列表 (list)"
-        echo "  [2] 新增站点并配置/签发证书 (add)"
-        echo "  [3] 修改已有站点配置参数 (edit)"
-        echo "  [4] 启用已禁用站点 (enable)"
-        echo "  [5] 禁用运行中站点 (disable)"
-        echo "  [6] 删除站点或清理证书 (remove)"
-        echo "  [7] 手动触发证书续期与同步 (renew)"
-        echo "  [8] 测试配置并重载 Nginx (nginx -t && reload)"
-        echo "  [0] 退出面板"
-        echo "--------------------------------------------------------"
+        printf '%s\n' "${CYAN}========================================================${NC}"
+        printf '%s\n' "${BOLD}${CYAN}      Nginx 站点与 SSL 证书交互式管理面板 (v${VERSION})${NC}"
+        printf '%s\n' "${CYAN}========================================================${NC}"
+        printf '%s\n' "  ${CYAN}[1]${NC} 查看所有站点状态列表 ${DIM}(list)${NC}"
+        printf '%s\n' "  ${CYAN}[2]${NC} 新增站点并配置/签发证书 ${DIM}(add)${NC}"
+        printf '%s\n' "  ${CYAN}[3]${NC} 修改已有站点配置参数 ${DIM}(edit)${NC}"
+        printf '%s\n' "  ${CYAN}[4]${NC} 启用已禁用站点 ${DIM}(enable)${NC}"
+        printf '%s\n' "  ${CYAN}[5]${NC} 禁用运行中站点 ${DIM}(disable)${NC}"
+        printf '%s\n' "  ${CYAN}[6]${NC} 删除站点或清理证书 ${DIM}(remove)${NC}"
+        printf '%s\n' "  ${CYAN}[7]${NC} 手动触发证书续期与同步 ${DIM}(renew)${NC}"
+        printf '%s\n' "  ${CYAN}[8]${NC} 测试配置并重载 Nginx ${DIM}(nginx -t && reload)${NC}"
+        printf '%s\n' "  ${DIM}[0] 退出面板${NC}"
+        printf '%s\n' "${DIM}--------------------------------------------------------${NC}"
         read -rp "请选择操作编号 [0-8]: " action
         case "${action:-}" in
             1) cmd_list ;;
@@ -776,9 +809,9 @@ interactive_menu() {
             5) cmd_disable || true ;;
             6) cmd_remove || true ;;
             7) cmd_renew || true ;;
-            8) nginx -t && systemctl reload nginx && echo "[OK] Nginx 配置测试通过并已重载。" || true ;;
-            0|q|Q) echo "已退出管理面板。"; exit 0 ;;
-            *) echo "[WARN] 无效选项，请输入 0 到 8 之间的数字。" ;;
+            8) nginx -t && systemctl reload nginx && log_ok "Nginx 配置测试通过并已重载。" || true ;;
+            0|q|Q) log_info "已退出管理面板。"; exit 0 ;;
+            *) log_warn "无效选项，请输入 0 到 8 之间的数字。" ;;
         esac
     done
 }
